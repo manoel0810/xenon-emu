@@ -573,13 +573,216 @@ impl HostInput for RealInput {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Real Audio
+// Real Audio (Windows `winmm.dll` waveOut 48 kHz 16-bit Stereo + 5.1 downmix)
 // -------------------------------------------------------------------------------------------------
 
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+mod winmm_audio {
+    use std::ffi::c_void;
+
+    const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const CALLBACK_NULL: u32 = 0;
+    const WHDR_DONE: u32 = 0x0000_0001;
+    const WHDR_PREPARED: u32 = 0x0000_0002;
+    const WHDR_INQUEUE: u32 = 0x0000_0010;
+    const NUM_BUFFERS: usize = 24;
+
+    #[repr(C)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C)]
+    struct WaveHdr {
+        lp_data: *mut u8,
+        dw_buffer_length: u32,
+        dw_bytes_recorded: u32,
+        dw_user: usize,
+        dw_flags: u32,
+        dw_loops: u32,
+        lp_next: *mut WaveHdr,
+        reserved: usize,
+    }
+
+    impl Default for WaveHdr {
+        fn default() -> Self {
+            Self {
+                lp_data: std::ptr::null_mut(),
+                dw_buffer_length: 0,
+                dw_bytes_recorded: 0,
+                dw_user: 0,
+                dw_flags: 0,
+                dw_loops: 0,
+                lp_next: std::ptr::null_mut(),
+                reserved: 0,
+            }
+        }
+    }
+
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn waveOutOpen(
+            phwo: *mut *mut c_void,
+            u_device_id: u32,
+            pwfx: *const WaveFormatEx,
+            dw_callback: usize,
+            dw_instance: usize,
+            fdw_open: u32,
+        ) -> u32;
+        fn waveOutPrepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutUnprepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutWrite(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutReset(hwo: *mut c_void) -> u32;
+        fn waveOutClose(hwo: *mut c_void) -> u32;
+    }
+
+    struct WaveSlot {
+        hdr: Box<WaveHdr>,
+        pcm: Vec<i16>,
+    }
+
+    pub struct WaveOutPlayer {
+        handle: *mut c_void,
+        slots: Vec<WaveSlot>,
+        cursor: usize,
+    }
+
+    // SAFETY: WaveOutPlayer is only ever accessed via `&mut self` through HostAudio.
+    unsafe impl Send for WaveOutPlayer {}
+    unsafe impl Sync for WaveOutPlayer {}
+
+    impl std::fmt::Debug for WaveOutPlayer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("WaveOutPlayer")
+                .field("open", &(!self.handle.is_null()))
+                .field("slots", &self.slots.len())
+                .finish()
+        }
+    }
+
+    impl WaveOutPlayer {
+        pub fn open() -> Option<Self> {
+            let fmt = WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: 2,
+                n_samples_per_sec: 48_000,
+                n_avg_bytes_per_sec: 48_000 * 2 * 2,
+                n_block_align: 4,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { waveOutOpen(&mut handle, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) };
+            if rc != 0 || handle.is_null() {
+                return None;
+            }
+            let mut slots = Vec::with_capacity(NUM_BUFFERS);
+            for _ in 0..NUM_BUFFERS {
+                slots.push(WaveSlot {
+                    hdr: Box::new(WaveHdr::default()),
+                    pcm: Vec::with_capacity(512),
+                });
+            }
+            println!("  [AUDIO] Windows waveOut opened (48000 Hz, 16-bit Stereo, 5.1->2.0 downmix)");
+            Some(Self { handle, slots, cursor: 0 })
+        }
+
+        pub fn submit_stereo(&mut self, stereo_pcm: &[i16]) {
+            if self.handle.is_null() || stereo_pcm.is_empty() {
+                return;
+            }
+            let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+            // Find the next slot that is not currently queued in the driver.
+            let mut chosen = None;
+            for offset in 0..self.slots.len() {
+                let idx = (self.cursor + offset) % self.slots.len();
+                let flags = self.slots[idx].hdr.dw_flags;
+                if (flags & WHDR_INQUEUE) == 0 {
+                    chosen = Some(idx);
+                    break;
+                }
+            }
+            let Some(idx) = chosen else {
+                return; // All buffers full; drop oldest frame gracefully rather than stalling CPU
+            };
+            self.cursor = (idx + 1) % self.slots.len();
+            let slot = &mut self.slots[idx];
+            unsafe {
+                if (slot.hdr.dw_flags & WHDR_PREPARED) != 0 {
+                    waveOutUnprepareHeader(self.handle, slot.hdr.as_mut(), hdr_size);
+                }
+                slot.pcm.clear();
+                slot.pcm.extend_from_slice(stereo_pcm);
+                slot.hdr.lp_data = slot.pcm.as_mut_ptr() as *mut u8;
+                slot.hdr.dw_buffer_length = (slot.pcm.len() * std::mem::size_of::<i16>()) as u32;
+                slot.hdr.dw_flags = 0;
+                slot.hdr.dw_loops = 0;
+                if waveOutPrepareHeader(self.handle, slot.hdr.as_mut(), hdr_size) == 0 {
+                    let _ = waveOutWrite(self.handle, slot.hdr.as_mut(), hdr_size);
+                }
+            }
+        }
+    }
+
+    impl Drop for WaveOutPlayer {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+                unsafe {
+                    let _ = waveOutReset(self.handle);
+                    for slot in &mut self.slots {
+                        if (slot.hdr.dw_flags & (WHDR_PREPARED | WHDR_DONE)) != 0 {
+                            let _ = waveOutUnprepareHeader(self.handle, slot.hdr.as_mut(), hdr_size);
+                        }
+                    }
+                    let _ = waveOutClose(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Downmixes 6-channel 5.1 interleaved PCM (`[FL, FR, FC, LFE, BL, BR]`) to 2-channel stereo.
+/// If `samples.len()` is not a multiple of 6, returns a copy as-is.
+pub fn downmix_51_to_stereo(samples: &[i16]) -> Vec<i16> {
+    if samples.len() % 6 != 0 {
+        return samples.to_vec();
+    }
+    let frames = samples.len() / 6;
+    let mut out = Vec::with_capacity(frames * 2);
+    for ch in samples.chunks_exact(6) {
+        let fl = ch[0] as f32;
+        let fr = ch[1] as f32;
+        let fc = ch[2] as f32;
+        let lfe = ch[3] as f32;
+        let bl = ch[4] as f32;
+        let br = ch[5] as f32;
+        let l = (fl + 0.707 * fc + 0.5 * lfe + 0.707 * bl).clamp(-32768.0, 32767.0) as i16;
+        let r = (fr + 0.707 * fc + 0.5 * lfe + 0.707 * br).clamp(-32768.0, 32767.0) as i16;
+        out.push(l);
+        out.push(r);
+    }
+    out
+}
+
 #[derive(Debug, Default)]
+#[cfg_attr(test, allow(dead_code))]
 pub struct RealAudio {
     pub total_samples_written: usize,
     buffer: Vec<i16>,
+    #[cfg(windows)]
+    player: Option<winmm_audio::WaveOutPlayer>,
+    #[cfg(windows)]
+    player_init_attempted: bool,
 }
 
 impl HostAudio for RealAudio {
@@ -588,6 +791,19 @@ impl HostAudio for RealAudio {
         if self.buffer.len() < 96_000 {
             let take = samples.len().min(96_000 - self.buffer.len());
             self.buffer.extend_from_slice(&samples[..take]);
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            if !self.player_init_attempted {
+                self.player_init_attempted = true;
+                if !crate::diag::config().headless {
+                    self.player = winmm_audio::WaveOutPlayer::open();
+                }
+            }
+            if let Some(player) = self.player.as_mut() {
+                let stereo = downmix_51_to_stereo(samples);
+                player.submit_stereo(&stereo);
+            }
         }
     }
 

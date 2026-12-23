@@ -91,6 +91,10 @@ impl KernelDispatcher {
                 self.xex_load_image(bus, arg(0), arg(3))
             }
 
+            // 0x004B: IoSynchronousDeviceIoControlRequest(ioctl, device_object, in_buf, in_len, out_buf, out_len, ...)
+            // Called periodically by dash optical/storage monitor threads (e.g. IOCTL 0x4D014); return STATUS_NOT_SUPPORTED.
+            0x004B => 0xC000_00BB,
+
             // 0x01A1: XexUnloadImage(hmodule) - see kernel/user_module.rs
             0x01A1 => self.xex_unload_image(bus, args.first().copied().unwrap_or(0)),
 
@@ -146,6 +150,13 @@ impl KernelDispatcher {
                         .flat_map(|i| (0..AUDIO_CHANNELS).map(move |c| (c, i)))
                         .map(|(c, i)| (read(c, i).clamp(-1.0, 1.0) * 32767.0).round() as i16)
                         .collect();
+                    let peak = pcm.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+                    if peak > 0 {
+                        static LOGGED_AUDIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED_AUDIO.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            println!("  [AUDIO] First non-silent XAudio2 frame submitted! (peak={})", peak);
+                        }
+                    }
                     self.host.audio().submit_pcm(&pcm);
                 }
                 0
@@ -176,8 +187,16 @@ impl KernelDispatcher {
             // 0x021C: XUsbcamSetConfig | 0x021D: XUsbcamGetState | 0x0221: XUsbcamGetView
             0x021C | 0x021D | 0x0221 => 0,
 
-            // 0x0224: XMACreateContext | 0x0226: XMAReleaseContext
-            0x0224 => 0x0000_3000,
+            // 0x0224: XMACreateContext(context_out_ptr) -> STATUS_NO_MEMORY (no hardware XMA decoder yet)
+            // Returning an error prevents XAudio2 from installing an uninitialized XMA context that traps on 0 Hz.
+            0x0224 => {
+                let out_ptr = args.first().copied().unwrap_or(0) & 0xFFFF_FFFF;
+                if out_ptr != 0 {
+                    let _ = bus.write_u32(out_ptr, 0);
+                }
+                0xC000_0017 // STATUS_NO_MEMORY
+            }
+            // 0x0226: XMAReleaseContext(context_ptr) -> 0
             0x0226 => 0,
 
             // 0x022E: XMASetInputBuffer0Valid | 0x022F: XMAIsInputBuffer0Valid | 0x0230: XMASetInputBuffer1Valid | 0x0231: XMAIsInputBuffer1Valid

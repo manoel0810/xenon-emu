@@ -11,7 +11,7 @@ use xenon_emu::host::PadState;
 use xenon_emu::kernel::input::{GamepadManager, XInputGamepad};
 
 use super::boot::Boot;
-use super::threads::{begin_dpc_call, begin_entry_call, end_entry_call, EntryFrame, ENTRY_RETURN_ORDINAL, bind_kthread, timer_dpc_thread, callback_stack_top, dynamic_thread_stack_top, end_dpc_call, interrupt_callback_thread, setup_kpcr, DpcFrame, GuestThread, DPC_RETURN_ORDINAL, DYNAMIC_STACK_SIZE};
+use super::threads::{audio_callback_thread, begin_dpc_call, begin_entry_call, end_entry_call, EntryFrame, ENTRY_RETURN_ORDINAL, bind_kthread, timer_dpc_thread, callback_stack_top, dynamic_thread_stack_top, end_dpc_call, interrupt_callback_thread, setup_kpcr, DpcFrame, GuestThread, DPC_RETURN_ORDINAL, DYNAMIC_STACK_SIZE};
 use crate::ui::wgpu_window::WgpuWindow;
 
 pub fn run(
@@ -75,6 +75,7 @@ pub fn run(
     } else {
         None
     };
+    let mut last_audio_pump = std::time::Instant::now();
     let mut frame = 0u64;
     while wgpu_window
         .as_ref()
@@ -164,8 +165,14 @@ pub fn run(
         }
 
         // 2. Feed live unified gamepad state (physical XInput ports 0..4 + keyboard fallback on port 0) into HLE Kernel
+        let script_buttons: u16 = diag
+            .script_input
+            .iter()
+            .filter(|&&(start, dur, _)| frame >= start && frame < start + dur)
+            .fold(0u16, |acc, &(_, _, mask)| acc | mask);
         if let Some(d) = display.as_mut() {
-            let gp0 = d.get_current_gamepad_state();
+            let mut gp0 = d.get_current_gamepad_state();
+            gp0.w_buttons |= script_buttons;
             kernel.update_gamepad(gp0);
             for slot in 1..4u32 {
                 let pad = match d.gamepad_mgr.poll(slot) {
@@ -195,7 +202,7 @@ pub fn run(
                 let pad = if slot == 0 {
                     let base = phys.unwrap_or_default();
                     PadState {
-                        w_buttons: base.w_buttons | kb_gp.w_buttons,
+                        w_buttons: base.w_buttons | kb_gp.w_buttons | script_buttons,
                         b_left_trigger: base.b_left_trigger.max(kb_gp.b_left_trigger),
                         b_right_trigger: base.b_right_trigger.max(kb_gp.b_right_trigger),
                         s_thumb_lx: if base.s_thumb_lx != 0 { base.s_thumb_lx } else { kb_gp.s_thumb_lx },
@@ -490,6 +497,46 @@ pub fn run(
                     callback_stack_top(slot - 48),
                     slot,
                     name,
+                ));
+            }
+        }
+
+        // 5c. XAudio2 render driver callbacks (XAudioRegisterRenderDriverClient, #0x01F3):
+        // 256 samples @ 48 kHz = 5.333 ms per audio frame. Pace by wall-clock time so pitch stays
+        // true to 48 kHz regardless of host FPS (or once per frame in headless mode), and keep at
+        // most one callback in flight per client to avoid overlapping KPCR/stack slots.
+        const AUDIO_FRAME_PERIOD: std::time::Duration = std::time::Duration::from_micros(5_333);
+        let audio_due = if diag.headless {
+            true
+        } else {
+            let now = std::time::Instant::now();
+            if now.duration_since(last_audio_pump) >= AUDIO_FRAME_PERIOD {
+                last_audio_pump = now;
+                true
+            } else {
+                false
+            }
+        };
+        if audio_due {
+            for (idx, client) in kernel.audio_clients.iter().enumerate() {
+                let Some((callback, argument)) = *client else { continue };
+                if callback == 0 {
+                    continue;
+                }
+                let prefix = format!("XAudio Client #{} Callback", idx);
+                let in_flight = guest_threads.iter().any(|t| t.active && t.name.starts_with(&prefix));
+                if in_flight {
+                    continue;
+                }
+                let slot = 48 + (next_callback_slot % 16);
+                next_callback_slot += 1;
+                guest_threads.push(audio_callback_thread(
+                    &mut bus,
+                    callback as u64,
+                    argument as u64,
+                    callback_stack_top(slot - 48),
+                    slot,
+                    format!("{} #{}", prefix, frame),
                 ));
             }
         }

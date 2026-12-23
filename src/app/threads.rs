@@ -200,6 +200,28 @@ pub fn interrupt_callback_thread(
     GuestThread { handle: 0, wait: None, name, cpu: cb_cpu, active: true, total_steps: 0, continuous: false }
 }
 
+/// XAudio render driver client callback (`XAudioRegisterRenderDriverClient`, #0x01F3):
+/// invoked at 48 kHz / 256 samples (~5.33 ms) as `callback(argument)` on a short-lived guest thread.
+pub fn audio_callback_thread(
+    bus: &mut MemoryBus,
+    routine: u64,
+    argument: u64,
+    stack: u64,
+    kpcr_slot: u64,
+    name: String,
+) -> GuestThread {
+    let routine = routine & 0xFFFF_FFFF;
+    let _ = bus.write_u32(stack - 8, 0x80001000);
+    let _ = bus.write_u32(stack + 0x100 - 8, 0x80001000);
+    let mut cb_cpu = Cpu::new(routine);
+    cb_cpu.regs.gpr[1] = stack;
+    cb_cpu.regs.gpr[3] = argument & 0xFFFF_FFFF;
+    let kpcr = setup_kpcr(bus, kpcr_slot, stack, stack - 0x20000);
+    cb_cpu.regs.gpr[13] = kpcr;
+    cb_cpu.regs.lr = 0x80001000;
+    GuestThread { handle: 0, wait: None, name, cpu: cb_cpu, active: true, total_steps: 0, continuous: false }
+}
+
 /// Registers the threads that exist before the first frame (Metro: only the primary thread).
 pub fn register_initial(
     bus: &mut MemoryBus,

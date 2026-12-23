@@ -131,6 +131,8 @@ pub struct DiagConfig {
     pub gpu_metrics: bool,
     /// XENON_SHADER_CACHE_DIR=<dir>: persistent versioned WGSL/PSO disk cache directory for WgpuBackend.
     pub shader_cache_dir: Option<String>,
+    /// XENON_SCRIPT_INPUT=300:RB,340:A,420:B: scripted button presses (start_frame, duration_frames, button_mask) for headless testing.
+    pub script_input: Vec<(u64, u64, u16)>,
 }
 
 /// A boolean variable: unset -> `default`; "0", "false", "off" or "no" (any case) -> false; any other value -> true.
@@ -224,8 +226,42 @@ impl DiagConfig {
                 .unwrap_or_default(),
             gpu_metrics: flag("XENON_GPU_METRICS"),
             shader_cache_dir: string("XENON_SHADER_CACHE_DIR").filter(|s| !s.trim().is_empty()),
+            script_input: parse_script_input(string("XENON_SCRIPT_INPUT").as_deref()),
         }
     }
+}
+
+fn parse_script_input(spec: Option<&str>) -> Vec<(u64, u64, u16)> {
+    use crate::kernel::input::*;
+    let Some(s) = spec else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in s.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let mut parts = entry.split(':');
+        let Some(frame) = parts.next().and_then(|p| p.trim().parse::<u64>().ok()) else { continue };
+        let Some(btn) = parts.next().map(|p| p.trim().to_ascii_uppercase()) else { continue };
+        let dur = parts.next().and_then(|p| p.trim().parse::<u64>().ok()).unwrap_or(4);
+        let mask = match btn.as_str() {
+            "A" => XINPUT_GAMEPAD_A,
+            "B" => XINPUT_GAMEPAD_B,
+            "X" => XINPUT_GAMEPAD_X,
+            "Y" => XINPUT_GAMEPAD_Y,
+            "UP" => XINPUT_GAMEPAD_DPAD_UP,
+            "DOWN" => XINPUT_GAMEPAD_DPAD_DOWN,
+            "LEFT" => XINPUT_GAMEPAD_DPAD_LEFT,
+            "RIGHT" => XINPUT_GAMEPAD_DPAD_RIGHT,
+            "LB" => XINPUT_GAMEPAD_LEFT_SHOULDER,
+            "RB" => XINPUT_GAMEPAD_RIGHT_SHOULDER,
+            "START" => XINPUT_GAMEPAD_START,
+            "BACK" => XINPUT_GAMEPAD_BACK,
+            _ => continue,
+        };
+        out.push((frame, dur, mask));
+    }
+    out
 }
 
 /// Process-wide configuration, read from the environment on first use.
