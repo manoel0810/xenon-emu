@@ -213,26 +213,43 @@ impl VfsDevice for MemoryDevice {
 // HostDirectoryDevice
 // -------------------------------------------------------------------------------------------------
 
-/// A host directory exposed read-only, with case-insensitive names (the console's FAT/flash file systems are
-/// case-insensitive: the dash asks for `XenonJKLatin.xtt`, the flash holds `xenonjklatin.xtt`).
+/// One or more host directories exposed read-only, with case-insensitive names (the console's FAT/flash file systems
+/// are case-insensitive: the dash asks for `XenonJKLatin.xtt`, the flash holds `xenonjklatin.xtt`).
 pub struct HostDirectoryDevice {
     name: String,
-    root: std::path::PathBuf,
+    roots: Vec<std::path::PathBuf>,
 }
 
 impl HostDirectoryDevice {
     pub fn new(name: &str, root: impl Into<std::path::PathBuf>) -> Self {
-        Self { name: name.to_string(), root: root.into() }
+        Self { name: name.to_string(), roots: vec![root.into()] }
     }
 
-    /// The host path of `relative_path`, matching each component case-insensitively.
+    pub fn with_roots(name: &str, roots: Vec<std::path::PathBuf>) -> Self {
+        Self { name: name.to_string(), roots }
+    }
+
+    /// The host path of `relative_path`, matching each component case-insensitively across `roots` in order.
     fn host_path(&self, relative_path: &str) -> Option<std::path::PathBuf> {
-        let mut path = self.root.clone();
-        for part in relative_path.split(['\\', '/']).filter(|p| !p.is_empty()) {
-            let entry = std::fs::read_dir(&path).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part))?;
-            path = entry.path();
+        let parts: Vec<&str> = relative_path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+        for root in &self.roots {
+            let mut path = root.clone();
+            let mut ok = true;
+            for part in &parts {
+                let Some(entry) = std::fs::read_dir(&path)
+                    .ok()
+                    .and_then(|rd| rd.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part)))
+                else {
+                    ok = false;
+                    break;
+                };
+                path = entry.path();
+            }
+            if ok && path.exists() {
+                return Some(path);
+            }
         }
-        Some(path)
+        None
     }
 }
 

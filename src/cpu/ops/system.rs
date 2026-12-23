@@ -44,6 +44,11 @@ impl Cpu {
                     || ((to & 0b00001) != 0 && a_u > simm_u);
 
                 if cond {
+                    // Xbox 360 debug/print traps (`twi 31, r0, 20..=26`, e.g. SIMM=22 BREAKPOINT_PRINT / DbgPrint):
+                    // non-fatal kernel debug traps that continue execution on the next instruction (Xenia InstrEmit_twi).
+                    if to == 31 && ra == 0 && (20..=26).contains(&simm) {
+                        return Ok(StepResult::Ok);
+                    }
                     return Err(format!("Trap condition met (twi TO={} r{}={} SIMM={}) at PC=0x{:08X}", to, ra, a, simm, pc));
                 }
             }

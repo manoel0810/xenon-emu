@@ -214,6 +214,27 @@ pub fn boot() -> Result<Boot, Box<dyn std::error::Error>> {
     let variables = kernel.register_variable_exports(&mut bus);
     kernel.user_modules.kernel_variables = variables.clone();
     kernel.user_modules.title_dir = metro_path.parent().filter(|_| is_metro).map(|d| d.to_path_buf());
+    // Overlay $SystemUpdate / title_dir behind console_flash on \Device\Flash (media:, flash:)
+    // so updated dashboard fonts/resources like XenonSCLatin.xtt resolve cleanly.
+    if let Some(title_dir) = kernel.user_modules.title_dir.clone() {
+        let mut roots = Vec::new();
+        if let Some(dir) = xenon_emu::diag::config()
+            .flash_dir
+            .as_ref()
+            .filter(|d| std::path::Path::new(d).is_dir())
+        {
+            roots.push(std::path::PathBuf::from(dir));
+        }
+        if title_dir.is_dir() && !roots.contains(&title_dir) {
+            roots.push(title_dir);
+        }
+        if !roots.is_empty() {
+            kernel.vfs.mount(
+                "\\device\\flash",
+                Box::new(xenon_emu::kernel::vfs::HostDirectoryDevice::with_roots("flash", roots)),
+            );
+        }
+    }
     for (lib, ordinal, slot) in dash_xex.variable_import_slots(&bus) {
         if lib.eq_ignore_ascii_case("xboxkrnl.exe") {
             if let Some(&(_, addr)) = variables.iter().find(|(o, _)| *o == ordinal) {

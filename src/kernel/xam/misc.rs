@@ -47,6 +47,10 @@ impl KernelDispatcher {
                 STATUS_DEVICE_NOT_CONNECTED as u64
             }
 
+            // 0x050E: XamPackageManagerGetFilePathW -> HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            // Returning an error prevents dash.xex from opening an uninitialized output path buffer.
+            0x050E => 0x8007_0002,
+
             // 0x0646: XamPackageManagerGetExperienceMode(mode_ptr) -> X_ERROR_SUCCESS. Deviation: Xenia only lists the
             // export; the console's xam (0x816E9AC0) asks its app 0xFE (message 0x25005) for the mode. The dash keeps
             // bit 0x2 at app+0x164 (0x921838D8), 1 on the console, and loads dashnui.xex only when it is set
