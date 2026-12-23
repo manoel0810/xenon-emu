@@ -11,8 +11,9 @@ pub mod texture;
 
 use std::collections::HashMap;
 
-use crate::gpu::backend::GpuBackend;
-use crate::gpu::descriptors::DrawInitiator;
+use crate::gpu::backend::{GpuBackend, GpuBackendMetrics};
+use crate::gpu::descriptors::{DrawInitiator, TextureFetchConstant};
+use crate::gpu::registers::{FETCH_CONSTANTS, RB_SURFACE_INFO};
 use crate::gpu::tiling::tiled_offset_2d;
 use crate::gpu::ucode::ShaderType;
 use crate::memory::MemoryBus;
@@ -35,7 +36,11 @@ pub struct SoftwareBackend {
     pixel_shader: (u64, Vec<u32>),
     raster_enabled: bool,
     raster_profile: Option<RasterProfile>,
+    draws: u64,
+    copies: u64,
     swaps: u64,
+    draw_time_ms: f64,
+    copy_time_ms: f64,
     last_swap: Option<(u32, u32, u32)>,
 }
 
@@ -50,7 +55,11 @@ impl SoftwareBackend {
             pixel_shader: (0, Vec::new()),
             raster_enabled: cfg.raster,
             raster_profile: cfg.raster_profile.then(|| (HashMap::new(), 0, 0.0)),
+            draws: 0,
+            copies: 0,
             swaps: 0,
+            draw_time_ms: 0.0,
+            copy_time_ms: 0.0,
             last_swap: None,
         }
     }
@@ -64,7 +73,11 @@ impl SoftwareBackend {
             pixel_shader: (0, Vec::new()),
             raster_enabled,
             raster_profile: None,
+            draws: 0,
+            copies: 0,
             swaps: 0,
+            draw_time_ms: 0.0,
+            copy_time_ms: 0.0,
             last_swap: None,
         }
     }
@@ -97,9 +110,12 @@ impl GpuBackend for SoftwareBackend {
     fn issue_copy(&mut self, bus: &mut MemoryBus) {
         let start = std::time::Instant::now();
         self.edram.resolve(bus);
+        let elapsed = start.elapsed().as_secs_f64();
+        self.copies += 1;
+        self.copy_time_ms += elapsed * 1000.0;
         if let Some((_, count, seconds)) = self.raster_profile.as_mut() {
             *count += 1;
-            *seconds += start.elapsed().as_secs_f64();
+            *seconds += elapsed;
         }
     }
 
@@ -171,16 +187,34 @@ impl GpuBackend for SoftwareBackend {
             }
         }
 
+        let elapsed = start.elapsed().as_secs_f64();
+        self.draws += 1;
+        self.draw_time_ms += elapsed * 1000.0;
         if let Some((draws, _, _)) = self.raster_profile.as_mut() {
             let entry = draws.entry(*ps_hash).or_insert((0, 0.0));
             entry.0 += 1;
-            entry.1 += start.elapsed().as_secs_f64();
+            entry.1 += elapsed;
         }
     }
 
-    fn issue_swap(&mut self, _bus: &MemoryBus, frontbuffer_phys: u32, width: u32, height: u32) {
+    fn issue_swap(&mut self, bus: &MemoryBus, frontbuffer_phys: u32, width: u32, height: u32) {
         self.swaps += 1;
-        self.last_swap = Some((frontbuffer_phys, width, height));
+        let (eff_w, eff_h) = if width > 0 && height > 0 {
+            (width, height)
+        } else {
+            let mut words = [0u32; 6];
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = bus.gpu_regs.get(FETCH_CONSTANTS + i as u32);
+            }
+            let fc = TextureFetchConstant { words };
+            if fc.fetch_type() == 2 {
+                fc.size_2d()
+            } else {
+                let pitch = bus.gpu_regs.get(RB_SURFACE_INFO) & 0x3FFF;
+                if pitch > 0 { (pitch, 720) } else { (1280, 720) }
+            }
+        };
+        self.last_swap = Some((frontbuffer_phys, eff_w, eff_h));
         if let Some((draws, resolves, resolve_seconds)) = self.raster_profile.as_ref()
             && self.swaps.is_multiple_of(100)
         {
@@ -203,7 +237,7 @@ impl GpuBackend for SoftwareBackend {
         };
         let w = width.min(sw_w);
         let h = height.min(sw_h);
-        if dst.len() < (w * h) as usize {
+        if w == 0 || h == 0 || dst.len() < (w * h) as usize {
             return false;
         }
         let dest_info = bus.gpu_regs.get(crate::gpu::registers::RB_COPY_DEST_INFO);
@@ -226,5 +260,23 @@ impl GpuBackend for SoftwareBackend {
             }
         }
         true
+    }
+
+    fn metrics(&self) -> GpuBackendMetrics {
+        GpuBackendMetrics {
+            backend_name: "SoftwareBackend (CPU)".into(),
+            draws: self.draws,
+            copies: self.copies,
+            swaps: self.swaps,
+            compiled_shaders: self.shader_cache.decoded_count() as u64,
+            compiled_pipelines: 0,
+            shader_cache_hits: self.shader_cache.hits,
+            shader_cache_misses: self.shader_cache.misses,
+            validation_errors: 0,
+            draw_time_ms: self.draw_time_ms,
+            copy_time_ms: self.copy_time_ms,
+            swap_time_ms: 0.0,
+            shader_compile_time_ms: 0.0,
+        }
     }
 }

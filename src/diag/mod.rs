@@ -117,6 +117,18 @@ pub struct DiagConfig {
     pub slice: u32,
     /// XENON_RASTER_PROFILE: every 100 swaps, print the host time spent rasterizing per pixel shader and resolving.
     pub raster_profile: bool,
+
+    // ---- Frame capture & GPU telemetry ----
+    /// XENON_CAPTURE_DIR=<dir>: save rendered frames from the active GpuBackend as PNGs into <dir>.
+    pub capture_dir: Option<String>,
+    /// XENON_CAPTURE_FILE=<path>: save the final rendered frame (.png or .bmp) directly to <path>.
+    pub capture_file: Option<String>,
+    /// XENON_CAPTURE_EVERY=<n>: when XENON_CAPTURE_DIR is set, capture a PNG every n XE_SWAPs (0 = first swap + final only).
+    pub capture_every: u64,
+    /// XENON_CAPTURE_FRAMES=100,200,400: specific frame numbers to capture into XENON_CAPTURE_DIR.
+    pub capture_frames: Vec<u64>,
+    /// XENON_GPU_METRICS: print structured GPU backend metrics at exit (auto-enabled when capture is configured).
+    pub gpu_metrics: bool,
 }
 
 /// A boolean variable: unset -> `default`; "0", "false", "off" or "no" (any case) -> false; any other value -> true.
@@ -202,6 +214,13 @@ impl DiagConfig {
             flash_dir: Some(string("XENON_FLASH_DIR").unwrap_or_else(|| "console_flash".to_string())),
             slice: parse::<u32>("XENON_SLICE").filter(|&n| n > 0).unwrap_or(25_000),
             raster_profile: flag("XENON_RASTER_PROFILE"),
+            capture_dir: string("XENON_CAPTURE_DIR").filter(|s| !s.trim().is_empty()),
+            capture_file: string("XENON_CAPTURE_FILE").filter(|s| !s.trim().is_empty()),
+            capture_every: parse("XENON_CAPTURE_EVERY").unwrap_or(0),
+            capture_frames: string("XENON_CAPTURE_FRAMES")
+                .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+                .unwrap_or_default(),
+            gpu_metrics: flag("XENON_GPU_METRICS"),
         }
     }
 }

@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::pump_events::EventLoopExtPumpEvents;
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -22,6 +23,7 @@ struct WindowState {
     window: Option<Arc<Window>>,
     open: bool,
     pending_resize: Option<(u32, u32)>,
+    pending_capture: bool,
 }
 
 impl ApplicationHandler for WindowState {
@@ -49,6 +51,13 @@ impl ApplicationHandler for WindowState {
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 self.pending_resize = Some((size.width, size.height));
             }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && !event.repeat
+                    && event.physical_key == PhysicalKey::Code(KeyCode::F12) =>
+            {
+                self.pending_capture = true;
+            }
             _ => {}
         }
     }
@@ -70,6 +79,7 @@ impl WgpuWindow {
             window: None,
             open: true,
             pending_resize: None,
+            pending_capture: false,
         };
         // Pump once so `ApplicationHandler::resumed` creates the native window.
         let _ = event_loop.pump_app_events(Some(Duration::ZERO), &mut state);
@@ -116,5 +126,10 @@ impl WgpuWindow {
             .event_loop
             .pump_app_events(Some(Duration::ZERO), &mut self.state);
         self.state.pending_resize.take()
+    }
+
+    /// Returns `true` once per `F12` keypress requesting a live GPU screenshot.
+    pub fn take_capture_request(&mut self) -> bool {
+        std::mem::take(&mut self.state.pending_capture)
     }
 }

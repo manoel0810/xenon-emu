@@ -2,10 +2,11 @@
 //! fires the VBlank callback and presents the frontbuffer.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use xenon_emu::cpu::{Cpu, StepResult};
 use xenon_emu::diag::{self, profile::Profiler, trace::TrapRing};
 use xenon_emu::gpu::display::resolve_path;
-use xenon_emu::gpu::{GpuDisplay, RingBuffer, XenosGpu};
+use xenon_emu::gpu::{capture_backend_frame, GpuDisplay, RingBuffer, XenosGpu, XENOS_HEIGHT, XENOS_WIDTH};
 
 use super::boot::Boot;
 use super::threads::{begin_dpc_call, begin_entry_call, end_entry_call, EntryFrame, ENTRY_RETURN_ORDINAL, bind_kthread, timer_dpc_thread, callback_stack_top, dynamic_thread_stack_top, end_dpc_call, interrupt_callback_thread, setup_kpcr, DpcFrame, GuestThread, DPC_RETURN_ORDINAL, DYNAMIC_STACK_SIZE};
@@ -60,6 +61,11 @@ pub fn run(
     let mut dpc_frames: HashMap<String, Vec<DpcFrame>> = HashMap::new();
     // module entry points (DllMain) in progress per thread, run by XexLoadImage before it returns
     let mut entry_frames: HashMap<String, Vec<EntryFrame>> = HashMap::new();
+    let run_start = std::time::Instant::now();
+    let capture_dir: Option<PathBuf> = diag.capture_dir.as_ref().map(PathBuf::from);
+    let capture_file: Option<PathBuf> = diag.capture_file.as_ref().map(PathBuf::from);
+    let mut last_captured_swap = 0u64;
+    let mut captures_written = 0u64;
     let mut frame = 0u64;
     while wgpu_window
         .as_ref()
@@ -89,6 +95,27 @@ pub fn run(
         if let Some(win) = wgpu_window.as_mut() {
             if let Some((rw, rh)) = win.poll_events() {
                 xenos_gpu.backend.on_resize(rw, rh);
+            }
+            if win.take_capture_request() {
+                let (cw, ch) = xenos_gpu
+                    .last_swap
+                    .filter(|&(_, w, h)| w > 0 && h > 0)
+                    .map_or((XENOS_WIDTH as u32, XENOS_HEIGHT as u32), |(_, w, h)| (w, h));
+                let dir = capture_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let out_path = dir.join(format!("capture_f{:05}_s{:04}.png", frame, xenos_gpu.swaps));
+                match capture_backend_frame(xenos_gpu.backend.as_ref(), &bus, &out_path, cw, ch) {
+                    Ok(st) => {
+                        captures_written += 1;
+                        println!(
+                            "  [CAPTURE] F12 saved {} ({}x{}, non_black={}/{}, unique_colors={}, mean_rgb=({:.1},{:.1},{:.1}))",
+                            out_path.display(), st.width, st.height, st.non_black_pixels, st.total_pixels,
+                            st.unique_colors, st.mean_rgb[0], st.mean_rgb[1], st.mean_rgb[2]
+                        );
+                    }
+                    Err(e) => println!("  [CAPTURE] F12 failed: {}", e),
+                }
             }
         }
         if let Some(d) = display.as_mut() {
@@ -406,6 +433,44 @@ pub fn run(
 
         // 6. Direct Presentation: when using WgpuWindow, XE_SWAP already presented GPU-side;
         // otherwise present through legacy GpuDisplay.
+        if let Some(dir) = capture_dir.as_ref() {
+            let (cw, ch) = xenos_gpu
+                .last_swap
+                .filter(|&(_, w, h)| w > 0 && h > 0)
+                .map_or((XENOS_WIDTH as u32, XENOS_HEIGHT as u32), |(_, w, h)| (w, h));
+            let swap_due = xenos_gpu.swaps > last_captured_swap
+                && (xenos_gpu.swaps == 1
+                    || (diag.capture_every > 0 && xenos_gpu.swaps.is_multiple_of(diag.capture_every)));
+            if swap_due {
+                last_captured_swap = xenos_gpu.swaps;
+                let out_path = dir.join(format!("swap_{:04}_f{:05}.png", xenos_gpu.swaps, frame));
+                match capture_backend_frame(xenos_gpu.backend.as_ref(), &bus, &out_path, cw, ch) {
+                    Ok(st) => {
+                        captures_written += 1;
+                        println!(
+                            "  [CAPTURE] {} ({}x{}, non_black={}/{}, unique={}, mean_rgb=({:.1},{:.1},{:.1}))",
+                            out_path.display(), st.width, st.height, st.non_black_pixels, st.total_pixels,
+                            st.unique_colors, st.mean_rgb[0], st.mean_rgb[1], st.mean_rgb[2]
+                        );
+                    }
+                    Err(e) => println!("  [CAPTURE] swap {} skipped: {}", xenos_gpu.swaps, e),
+                }
+            }
+            if diag.capture_frames.contains(&frame) {
+                let out_path = dir.join(format!("frame_{:05}.png", frame));
+                match capture_backend_frame(xenos_gpu.backend.as_ref(), &bus, &out_path, cw, ch) {
+                    Ok(st) => {
+                        captures_written += 1;
+                        println!(
+                            "  [CAPTURE] {} ({}x{}, non_black={}/{}, unique={}, mean_rgb=({:.1},{:.1},{:.1}))",
+                            out_path.display(), st.width, st.height, st.non_black_pixels, st.total_pixels,
+                            st.unique_colors, st.mean_rgb[0], st.mean_rgb[1], st.mean_rgb[2]
+                        );
+                    }
+                    Err(e) => println!("  [CAPTURE] frame {} skipped: {}", frame, e),
+                }
+            }
+        }
         if let Some(d) = display.as_mut() {
             let needs_present = d.window.is_some() || frame == 70 || frame == 180 || frame == 290;
             if needs_present {
@@ -467,6 +532,67 @@ pub fn run(
             }
         }
         profiler.print_hot();
+    }
+
+    // Final backend capture & structured GPU metrics summary.
+    let (cw, ch) = xenos_gpu
+        .last_swap
+        .filter(|&(_, w, h)| w > 0 && h > 0)
+        .map_or((XENOS_WIDTH as u32, XENOS_HEIGHT as u32), |(_, w, h)| (w, h));
+    if let Some(path) = capture_file.as_ref() {
+        match capture_backend_frame(xenos_gpu.backend.as_ref(), &bus, path, cw, ch) {
+            Ok(st) => {
+                captures_written += 1;
+                println!(
+                    "[CAPTURE] Final -> {} ({}x{}, non_black={}/{}, unique={}, mean_rgb=({:.1},{:.1},{:.1}))",
+                    path.display(), st.width, st.height, st.non_black_pixels, st.total_pixels,
+                    st.unique_colors, st.mean_rgb[0], st.mean_rgb[1], st.mean_rgb[2]
+                );
+            }
+            Err(e) => println!("[CAPTURE] Final capture failed: {}", e),
+        }
+    }
+    if let Some(dir) = capture_dir.as_ref() {
+        let out_path = dir.join(format!("final_f{:05}.png", frame));
+        match capture_backend_frame(xenos_gpu.backend.as_ref(), &bus, &out_path, cw, ch) {
+            Ok(st) => {
+                captures_written += 1;
+                println!(
+                    "[CAPTURE] Final -> {} ({}x{}, non_black={}/{}, unique={}, mean_rgb=({:.1},{:.1},{:.1}))",
+                    out_path.display(), st.width, st.height, st.non_black_pixels, st.total_pixels,
+                    st.unique_colors, st.mean_rgb[0], st.mean_rgb[1], st.mean_rgb[2]
+                );
+            }
+            Err(e) => println!("[CAPTURE] Final capture skipped: {}", e),
+        }
+    }
+
+    if diag.gpu_metrics || capture_dir.is_some() || capture_file.is_some() {
+        let wall_s = run_start.elapsed().as_secs_f64();
+        let fps = if wall_s > 0.0 { frame as f64 / wall_s } else { 0.0 };
+        let m = xenos_gpu.backend.metrics();
+        println!("================ [GPU METRICS SUMMARY] ================");
+        println!("  Backend            : {}", m.backend_name);
+        println!("  Frames / Wall time : {} frames in {:.2}s ({:.1} FPS)", frame, wall_s, fps);
+        println!(
+            "  CP Packets         : {} (real_draws={}, swaps={}, ib_errors={}, wait_blocks={})",
+            xenos_gpu.packets_executed, xenos_gpu.real_draws, xenos_gpu.swaps,
+            xenos_gpu.ib_decode_errors, xenos_gpu.wait_blocks
+        );
+        println!(
+            "  Backend Ops        : draws={}, copies={}, swaps={}",
+            m.draws, m.copies, m.swaps
+        );
+        println!(
+            "  Shaders / Cache    : compiled_shaders={}, compiled_pipelines={}, hits={}, misses={}, validation_errors={}",
+            m.compiled_shaders, m.compiled_pipelines, m.shader_cache_hits, m.shader_cache_misses, m.validation_errors
+        );
+        println!(
+            "  Backend Timings    : draw={:.2}ms, copy={:.2}ms, swap={:.2}ms, shader_compile={:.2}ms",
+            m.draw_time_ms, m.copy_time_ms, m.swap_time_ms, m.shader_compile_time_ms
+        );
+        println!("  Captures written   : {}", captures_written);
+        println!("=======================================================");
     }
 
     if let Some(d) = display.as_ref() {

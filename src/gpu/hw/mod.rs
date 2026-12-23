@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::gpu::backend::GpuBackend;
+use crate::gpu::backend::{GpuBackend, GpuBackendMetrics};
 use crate::gpu::descriptors::{DrawInitiator, TextureFetchConstant};
 use crate::gpu::registers::{
     BOOL_CONSTANTS, FETCH_CONSTANTS, FLOAT_CONSTANTS, LOOP_CONSTANTS, PA_CL_CLIP_CNTL,
@@ -153,7 +153,13 @@ pub struct WgpuBackend {
     pub swaps: u64,
     pub compiled_shaders: u64,
     pub compiled_pipelines: u64,
+    pub shader_cache_hits: u64,
+    pub shader_cache_misses: u64,
     pub validation_errors: u64,
+    pub draw_time_ms: f64,
+    pub copy_time_ms: f64,
+    pub swap_time_ms: f64,
+    pub shader_compile_time_ms: f64,
 }
 
 impl WgpuBackend {
@@ -316,7 +322,13 @@ impl WgpuBackend {
             swaps: 0,
             compiled_shaders: 0,
             compiled_pipelines: 0,
+            shader_cache_hits: 0,
+            shader_cache_misses: 0,
             validation_errors: 0,
+            draw_time_ms: 0.0,
+            copy_time_ms: 0.0,
+            swap_time_ms: 0.0,
+            shader_compile_time_ms: 0.0,
         }
     }
 
@@ -498,8 +510,11 @@ impl WgpuBackend {
     ) -> Option<Arc<wgpu::ShaderModule>> {
         let key = (stage, hash, interp_count);
         if let Some(m) = self.module_cache.get(&key) {
+            self.shader_cache_hits += 1;
             return Some(Arc::clone(m));
         }
+        self.shader_cache_misses += 1;
+        let t0 = std::time::Instant::now();
 
         let wgsl_src = if let Some(shader_ir) = ir {
             translate_to_wgsl(shader_ir, interp_count).wgsl
@@ -521,6 +536,7 @@ impl WgpuBackend {
             eprintln!("[wgpu] WGSL shader validation error ({label}): {err}");
             return None;
         }
+        self.shader_compile_time_ms += t0.elapsed().as_secs_f64() * 1000.0;
         self.compiled_shaders += 1;
         self.module_cache.insert(key, Arc::clone(&module));
         Some(module)
@@ -551,6 +567,7 @@ impl WgpuBackend {
         };
 
         let label = format!("xenon_pso_{vs_hash:016x}_{ps_hash:016x}_i{interp_count}");
+        let t0 = std::time::Instant::now();
         self.ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = self
             .ctx
@@ -589,6 +606,7 @@ impl WgpuBackend {
             eprintln!("[wgpu] WGSL pipeline validation error ({label}): {err}");
             return false;
         }
+        self.shader_compile_time_ms += t0.elapsed().as_secs_f64() * 1000.0;
         self.compiled_pipelines += 1;
         self.pipeline_cache.insert(key, pipeline);
         true
@@ -610,6 +628,7 @@ impl GpuBackend for WgpuBackend {
     }
 
     fn issue_draw(&mut self, bus: &mut MemoryBus, initiator: DrawInitiator, indices: &[u32]) {
+        let t0 = std::time::Instant::now();
         if !matches!(initiator.prim_type, 0x04 | 0x05 | 0x06 | 0x08 | 0x0D) {
             return;
         }
@@ -802,9 +821,11 @@ impl GpuBackend for WgpuBackend {
         }
         self.ctx.queue.submit(std::iter::once(encoder.finish()));
         self.draws += 1;
+        self.draw_time_ms += t0.elapsed().as_secs_f64() * 1000.0;
     }
 
     fn issue_copy(&mut self, bus: &mut MemoryBus) {
+        let t0 = std::time::Instant::now();
         let copy_control = bus.gpu_regs.get(RB_COPY_CONTROL);
         let color_clear = copy_control & 0x100 != 0;
         let command = (copy_control >> 20) & 3;
@@ -818,9 +839,11 @@ impl GpuBackend for WgpuBackend {
             self.clear_color(rgba);
         }
         self.copies += 1;
+        self.copy_time_ms += t0.elapsed().as_secs_f64() * 1000.0;
     }
 
     fn issue_swap(&mut self, bus: &MemoryBus, frontbuffer_phys: u32, width: u32, height: u32) {
+        let t0 = std::time::Instant::now();
         let mut words = [0u32; 6];
         for (i, w) in words.iter_mut().enumerate() {
             *w = bus.gpu_regs.get(FETCH_CONSTANTS + i as u32);
@@ -856,6 +879,7 @@ impl GpuBackend for WgpuBackend {
             };
             let _ = presenter.present_view(view);
         }
+        self.swap_time_ms += t0.elapsed().as_secs_f64() * 1000.0;
     }
 
     fn on_resize(&mut self, width: u32, height: u32) {
@@ -942,6 +966,24 @@ impl GpuBackend for WgpuBackend {
         drop(mapped);
         staging.unmap();
         true
+    }
+
+    fn metrics(&self) -> GpuBackendMetrics {
+        GpuBackendMetrics {
+            backend_name: format!("WgpuBackend ({}, {})", self.ctx.adapter_name, self.ctx.backend_name),
+            draws: self.draws,
+            copies: self.copies,
+            swaps: self.swaps,
+            compiled_shaders: self.compiled_shaders,
+            compiled_pipelines: self.compiled_pipelines,
+            shader_cache_hits: self.shader_cache_hits,
+            shader_cache_misses: self.shader_cache_misses,
+            validation_errors: self.validation_errors,
+            draw_time_ms: self.draw_time_ms,
+            copy_time_ms: self.copy_time_ms,
+            swap_time_ms: self.swap_time_ms,
+            shader_compile_time_ms: self.shader_compile_time_ms,
+        }
     }
 }
 

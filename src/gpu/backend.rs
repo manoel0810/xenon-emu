@@ -6,6 +6,24 @@ use crate::gpu::descriptors::DrawInitiator;
 use crate::gpu::ucode::ShaderType;
 use crate::memory::MemoryBus;
 
+/// Runtime performance and cache telemetry reported by a `GpuBackend`.
+#[derive(Debug, Clone, Default)]
+pub struct GpuBackendMetrics {
+    pub backend_name: String,
+    pub draws: u64,
+    pub copies: u64,
+    pub swaps: u64,
+    pub compiled_shaders: u64,
+    pub compiled_pipelines: u64,
+    pub shader_cache_hits: u64,
+    pub shader_cache_misses: u64,
+    pub validation_errors: u64,
+    pub draw_time_ms: f64,
+    pub copy_time_ms: f64,
+    pub swap_time_ms: f64,
+    pub shader_compile_time_ms: f64,
+}
+
 /// Rendering and resource backend driven by the Xenos Command Processor (`XenosGpu`).
 pub trait GpuBackend {
     /// Notified whenever the CP writes a Xenos register (`Type0`, `Type1`, `SET_CONSTANT*`, `REG_RMW`, etc.).
@@ -32,6 +50,14 @@ pub trait GpuBackend {
     /// Reads back the latest presented frontbuffer into `dst` (host `0x00RRGGBB`) for headless/golden testing.
     fn readback_frontbuffer(&self, _bus: &MemoryBus, _dst: &mut [u32], _width: u32, _height: u32) -> bool {
         false
+    }
+
+    /// Returns runtime draw/resolve/shader/timing telemetry for diagnostics and benchmarking.
+    fn metrics(&self) -> GpuBackendMetrics {
+        GpuBackendMetrics {
+            backend_name: "Unknown".into(),
+            ..Default::default()
+        }
     }
 }
 
