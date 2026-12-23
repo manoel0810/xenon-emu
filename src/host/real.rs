@@ -640,6 +640,7 @@ mod winmm_audio {
         fn waveOutPrepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
         fn waveOutUnprepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
         fn waveOutWrite(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutSetVolume(hwo: *mut c_void, dw_volume: u32) -> u32;
         fn waveOutReset(hwo: *mut c_void) -> u32;
         fn waveOutClose(hwo: *mut c_void) -> u32;
     }
@@ -683,6 +684,9 @@ mod winmm_audio {
             let rc = unsafe { waveOutOpen(&mut handle, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) };
             if rc != 0 || handle.is_null() {
                 return None;
+            }
+            unsafe {
+                let _ = waveOutSetVolume(handle, 0xFFFF_FFFF);
             }
             let mut slots = Vec::with_capacity(NUM_BUFFERS);
             for _ in 0..NUM_BUFFERS {
@@ -751,11 +755,41 @@ mod winmm_audio {
     }
 }
 
-/// Downmixes 6-channel 5.1 interleaved PCM (`[FL, FR, FC, LFE, BL, BR]`) to 2-channel stereo.
-/// If `samples.len()` is not a multiple of 6, returns a copy as-is.
-pub fn downmix_51_to_stereo(samples: &[i16]) -> Vec<i16> {
+/// Default host audio output gain (+12 dB) to compensate for Xbox 360 Dashboard UI sounds
+/// mastered around -20 dB; overridable via `XENON_AUDIO_GAIN=<float>`.
+#[cfg_attr(test, allow(dead_code))]
+const DEFAULT_AUDIO_GAIN: f32 = 4.0;
+
+#[cfg_attr(test, allow(dead_code))]
+fn audio_gain() -> f32 {
+    static GAIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *GAIN.get_or_init(|| {
+        std::env::var("XENON_AUDIO_GAIN")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && v >= 0.0)
+            .unwrap_or(DEFAULT_AUDIO_GAIN)
+    })
+}
+
+/// Applies gain with a smooth soft-clipper so boosted UI sounds stay punchy without harsh clipping.
+#[inline]
+fn apply_gain_soft_clip(sample: f32, gain: f32) -> i16 {
+    let norm = (sample * gain) / 32768.0;
+    let limited = if norm.abs() <= 0.85 {
+        norm
+    } else {
+        // Smoothly compress peaks above 0.85 into [0.85, 1.0)
+        norm.signum() * (0.85 + 0.15 * ((norm.abs() - 0.85) / 0.15).tanh())
+    };
+    (limited * 32767.0).clamp(-32768.0, 32767.0) as i16
+}
+
+/// Downmixes 6-channel 5.1 interleaved PCM (`[FL, FR, FC, LFE, BL, BR]`) to 2-channel stereo
+/// with output gain and soft limiting. If `samples.len()` is not a multiple of 6, applies gain as-is.
+pub fn downmix_51_to_stereo_with_gain(samples: &[i16], gain: f32) -> Vec<i16> {
     if samples.len() % 6 != 0 {
-        return samples.to_vec();
+        return samples.iter().map(|&s| apply_gain_soft_clip(s as f32, gain)).collect();
     }
     let frames = samples.len() / 6;
     let mut out = Vec::with_capacity(frames * 2);
@@ -766,12 +800,17 @@ pub fn downmix_51_to_stereo(samples: &[i16]) -> Vec<i16> {
         let lfe = ch[3] as f32;
         let bl = ch[4] as f32;
         let br = ch[5] as f32;
-        let l = (fl + 0.707 * fc + 0.5 * lfe + 0.707 * bl).clamp(-32768.0, 32767.0) as i16;
-        let r = (fr + 0.707 * fc + 0.5 * lfe + 0.707 * br).clamp(-32768.0, 32767.0) as i16;
-        out.push(l);
-        out.push(r);
+        let l = fl + 0.707 * fc + 0.5 * lfe + 0.707 * bl;
+        let r = fr + 0.707 * fc + 0.5 * lfe + 0.707 * br;
+        out.push(apply_gain_soft_clip(l, gain));
+        out.push(apply_gain_soft_clip(r, gain));
     }
     out
+}
+
+/// Downmixes 6-channel 5.1 interleaved PCM (`[FL, FR, FC, LFE, BL, BR]`) to 2-channel stereo at unity gain.
+pub fn downmix_51_to_stereo(samples: &[i16]) -> Vec<i16> {
+    downmix_51_to_stereo_with_gain(samples, 1.0)
 }
 
 #[derive(Debug, Default)]
@@ -801,7 +840,7 @@ impl HostAudio for RealAudio {
                 }
             }
             if let Some(player) = self.player.as_mut() {
-                let stereo = downmix_51_to_stereo(samples);
+                let stereo = downmix_51_to_stereo_with_gain(samples, audio_gain());
                 player.submit_stereo(&stereo);
             }
         }
