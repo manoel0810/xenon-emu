@@ -627,6 +627,21 @@ pub fn shader_hash(words: &[u32]) -> u64 {
         .fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
 }
 
+/// Number of control-flow pairs (`Shader::AnalyzeUcode`): up to the earliest `exec` address.
+pub fn control_flow_length(words: &[u32]) -> usize {
+    let mut bound = words.len() / 3;
+    let mut i = 0;
+    while i < bound {
+        for cf in unpack_cf_pair([words[i * 3], words[i * 3 + 1], words[i * 3 + 2]]) {
+            if cf.opcode().is_exec() {
+                bound = bound.min(cf.exec_address() as usize);
+            }
+        }
+        i += 1;
+    }
+    bound
+}
+
 /// AluInstruction::GetSwizzledComponentIndex: ALU swizzles are relative to the component index.
 pub fn swizzled_component_index(swizzle: u32, component_index: u32) -> u32 {
     ((swizzle >> (2 * component_index)) + component_index) & 3

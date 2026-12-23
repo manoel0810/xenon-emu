@@ -669,20 +669,7 @@ impl CompiledShader {
     }
 }
 
-/// The number of control flow pairs (Shader::AnalyzeUcode): up to the first exec's address.
-pub fn control_flow_length(words: &[u32]) -> usize {
-    let mut bound = words.len() / 3;
-    let mut i = 0;
-    while i < bound {
-        for cf in unpack_cf_pair([words[i * 3], words[i * 3 + 1], words[i * 3 + 2]]) {
-            if cf.opcode().is_exec() {
-                bound = bound.min(cf.exec_address() as usize);
-            }
-        }
-        i += 1;
-    }
-    bound
-}
+pub use crate::gpu::ucode::control_flow_length;
 
 fn temp_index(index: u32, relative: bool, state: &ShaderState) -> usize {
     if relative { ((index as i32 + state.al) & 63) as usize } else { (index & 63) as usize }
