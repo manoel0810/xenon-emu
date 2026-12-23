@@ -52,11 +52,12 @@ impl XmaContextData {
     }
 
     // Dword 0 (verified against live dash.xex 17559 contexts 0x07900009 / 0x07D00004):
-    //   [0..12]  input_buffer_0_packet_count
-    //   [12..20] loop_count
-    //   [20]     input_buffer_0_valid
-    //   [21]     input_buffer_1_valid
-    //   [22..27] output_buffer_block_count (in 256-byte blocks)
+    //   [0..12]  input_buffer_0_packet_count (12 bits)
+    //   [12..20] loop_count (8 bits)
+    //   [20]     input_buffer_0_valid (1 bit)
+    //   [21]     input_buffer_1_valid (1 bit)
+    //   [22..27] output_buffer_block_count (5 bits, in 256-byte blocks)
+    //   [27..32] output_buffer_write_offset (5 bits, in 256-byte blocks)
     pub fn input_buffer_0_packet_count(&self) -> u32 {
         self.raw[0] & 0x0FFF
     }
@@ -85,6 +86,12 @@ impl XmaContextData {
     }
     pub fn output_buffer_block_count(&self) -> u32 {
         (self.raw[0] >> 22) & 0x1F
+    }
+    pub fn output_buffer_write_offset(&self) -> u32 {
+        (self.raw[0] >> 27) & 0x1F
+    }
+    pub fn set_output_buffer_write_offset(&mut self, v: u32) {
+        self.raw[0] = (self.raw[0] & !(0x1F << 27)) | ((v & 0x1F) << 27);
     }
 
     // Dword 1 (verified against live dash.xex 17559 contexts 0xB8800000 / 0x90800000):
@@ -146,16 +153,9 @@ impl XmaContextData {
     }
 
     // Dword 9:
-    //   [0..5]   output_buffer_write_offset (in 256-byte blocks)
-    //   [5..10]  output_buffer_read_offset (in 256-byte blocks)
-    pub fn output_buffer_write_offset(&self) -> u32 {
-        self.raw[9] & 0x1F
-    }
-    pub fn set_output_buffer_write_offset(&mut self, v: u32) {
-        self.raw[9] = (self.raw[9] & !0x1F) | (v & 0x1F);
-    }
+    //   [0..5]   output_buffer_read_offset (in 256-byte blocks, owned by guest)
     pub fn output_buffer_read_offset(&self) -> u32 {
-        (self.raw[9] >> 5) & 0x1F
+        self.raw[9] & 0x1F
     }
 }
 
@@ -318,6 +318,12 @@ impl XmaDecoder {
                     write_off = next_write;
                 }
                 ctx.set_output_buffer_write_offset(write_off);
+                if log {
+                    println!(
+                        "  [XMA] Streamed ctx 0x{:08X}: cursor={}/{} rd={} wr={} dw9=0x{:08X}",
+                        addr, self.contexts[i].pending_cursor, self.contexts[i].pending_pcm.len(), read_off, write_off, ctx.raw[9]
+                    );
+                }
             }
 
             // Only mark the input buffer consumed once all of its decoded PCM has been written to the output ring.

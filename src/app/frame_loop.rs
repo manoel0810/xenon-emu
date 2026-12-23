@@ -76,6 +76,7 @@ pub fn run(
         None
     };
     let mut last_audio_pump = std::time::Instant::now();
+    let mut audio_accum = std::time::Duration::ZERO;
     let mut frame = 0u64;
     while wgpu_window
         .as_ref()
@@ -503,45 +504,113 @@ pub fn run(
 
         // 5c. XMA2 hardware context decoder + XAudio2 render driver callbacks (enabled by default;
         // XENON_AUDIO=0 disables).
-        kernel.xma_decoder.pump(&mut bus);
+        // Each XAudio2 frame is 256 samples @ 48 kHz = 5.333 ms (~3.125 callbacks per 60 Hz frame).
+        // Accumulate wall-clock time and run each due callback inline so 60 FPS VSync never starves
+        // the Windows waveOut queue (which previously caused 60 Hz underrun static/crackling).
         const AUDIO_FRAME_PERIOD: std::time::Duration = std::time::Duration::from_micros(5_333);
+        const MAX_AUDIO_CATCHUP: std::time::Duration = std::time::Duration::from_micros(21_332); // up to 4 frames/tick
         let audio_enabled = std::env::var("XENON_AUDIO")
             .ok()
             .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"));
-        let audio_due = if !audio_enabled {
-            false
+        let audio_ticks: u32 = if !audio_enabled {
+            0
         } else if diag.headless {
-            true
+            3 // 3 * 256 = 768 samples per 60 Hz headless frame
         } else {
             let now = std::time::Instant::now();
-            if now.duration_since(last_audio_pump) >= AUDIO_FRAME_PERIOD {
-                last_audio_pump = now;
-                true
-            } else {
-                false
+            audio_accum = (audio_accum + now.duration_since(last_audio_pump)).min(MAX_AUDIO_CATCHUP);
+            last_audio_pump = now;
+            let mut n = 0u32;
+            while audio_accum >= AUDIO_FRAME_PERIOD {
+                audio_accum -= AUDIO_FRAME_PERIOD;
+                n += 1;
             }
+            n
         };
-        if audio_due {
-            for (idx, client) in kernel.audio_clients.iter().enumerate() {
-                let Some((callback, argument)) = *client else { continue };
+        for tick in 0..audio_ticks {
+            kernel.xma_decoder.pump(&mut bus);
+            for idx in 0..kernel.audio_clients.len() {
+                let Some((callback, argument)) = kernel.audio_clients[idx] else { continue };
                 if callback == 0 {
                     continue;
                 }
                 let prefix = format!("XAudio Client #{} Callback", idx);
-                let in_flight = guest_threads.iter().any(|t| t.active && t.name.starts_with(&prefix));
-                if in_flight {
+                if guest_threads.iter().any(|t| t.active && t.name.starts_with(&prefix)) {
                     continue;
                 }
                 let slot = 48 + (next_callback_slot % 16);
                 next_callback_slot += 1;
-                guest_threads.push(audio_callback_thread(
+                let mut cb = audio_callback_thread(
                     &mut bus,
                     callback as u64,
                     argument as u64,
                     callback_stack_top(slot - 48),
                     slot,
-                    format!("{} #{}", prefix, frame),
-                ));
+                    format!("{} #{}.{}", prefix, frame, tick),
+                );
+                // Execute the short audio callback inline until it returns or parks on a lock.
+                bus.current_thread.clear();
+                bus.current_thread.push_str(&cb.name);
+                for _ in 0..200_000 {
+                    let current_pc = cb.cpu.regs.pc;
+                    bus.current_pc = current_pc;
+                    bus.current_lr = cb.cpu.regs.lr;
+                    bus.current_sp = cb.cpu.regs.gpr[1];
+                    let Ok(op_raw) = bus.read_u32(current_pc) else {
+                        cb.active = false;
+                        break;
+                    };
+                    match cb.cpu.execute(&mut bus, op_raw) {
+                        Ok(StepResult::Ok) => {
+                            cb.total_steps += 1;
+                        }
+                        Ok(StepResult::Syscall { lev: _, pc }) => {
+                            let thunk = thunk_map.get(&pc).or_else(|| thunk_map.get(&(pc & 0xFFFF_FFFF)));
+                            if let Some((lib, ordinal)) = thunk {
+                                let is_term = *ordinal == 0x0019 && lib.eq_ignore_ascii_case("xboxkrnl.exe");
+                                let args = [
+                                    cb.cpu.regs.gpr[3], cb.cpu.regs.gpr[4], cb.cpu.regs.gpr[5],
+                                    cb.cpu.regs.gpr[6], cb.cpu.regs.gpr[7], cb.cpu.regs.gpr[8],
+                                    cb.cpu.regs.gpr[9], cb.cpu.regs.gpr[10],
+                                ];
+                                kernel.current_thread = cb.handle;
+                                kernel.current_kthread = bus.read_u32(cb.cpu.regs.gpr[13] + 0x100).unwrap_or(0);
+                                kernel.current_pcr = cb.cpu.regs.gpr[13] as u32;
+                                kernel.pending_wait = None;
+                                let ret = kernel.dispatch(lib, *ordinal, &args, &mut bus);
+                                cb.cpu.regs.gpr[3] = ret;
+                                cb.cpu.regs.pc = cb.cpu.regs.lr;
+                                if let Some(wait) = kernel.pending_wait.take() {
+                                    cb.wait = Some(wait);
+                                    break;
+                                }
+                                if is_term {
+                                    cb.active = false;
+                                    break;
+                                }
+                            } else {
+                                cb.active = false;
+                                break;
+                            }
+                        }
+                        Ok(StepResult::Halted) => {
+                            cb.active = false;
+                            break;
+                        }
+                        Err(e) => {
+                            println!(
+                                "  [THREAD TRAP] '{}' trapped at frame {} pc=0x{:08X} SP=0x{:08X}: {} -- thread stopped",
+                                cb.name, frame, current_pc, cb.cpu.regs.gpr[1], e
+                            );
+                            cb.active = false;
+                            break;
+                        }
+                    }
+                }
+                if cb.active {
+                    // Parked on a lock/event: hand off to the normal scheduler to wake later.
+                    guest_threads.push(cb);
+                }
             }
         }
 

@@ -822,6 +822,43 @@ pub struct RealAudio {
     player: Option<winmm_audio::WaveOutPlayer>,
     #[cfg(windows)]
     player_init_attempted: bool,
+    dump_pcm: Vec<i16>,
+}
+
+impl Drop for RealAudio {
+    fn drop(&mut self) {
+        if !self.dump_pcm.is_empty()
+            && let Ok(path) = std::env::var("XENON_AUDIO_DUMP")
+            && !path.trim().is_empty()
+        {
+            let data_bytes = (self.dump_pcm.len() * 2) as u32;
+            let riff_size = 36 + data_bytes;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&riff_size.to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            wav.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+            wav.extend_from_slice(&48_000u32.to_le_bytes());
+            wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+            wav.extend_from_slice(&4u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for &s in &self.dump_pcm {
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+            if std::fs::write(&path, &wav).is_ok() {
+                println!(
+                    "  [AUDIO] Dumped {} stereo samples ({:.2}s @ 48 kHz) to {}",
+                    self.dump_pcm.len() / 2,
+                    (self.dump_pcm.len() / 2) as f64 / 48_000.0,
+                    path
+                );
+            }
+        }
+    }
 }
 
 impl HostAudio for RealAudio {
@@ -830,6 +867,13 @@ impl HostAudio for RealAudio {
         if self.buffer.len() < 96_000 {
             let take = samples.len().min(96_000 - self.buffer.len());
             self.buffer.extend_from_slice(&samples[..take]);
+        }
+        let stereo = downmix_51_to_stereo_with_gain(samples, audio_gain());
+        if std::env::var("XENON_AUDIO_DUMP").is_ok()
+            && self.dump_pcm.len() < 48_000 * 2 * 10
+            && (!self.dump_pcm.is_empty() || stereo.iter().any(|&s| s != 0))
+        {
+            self.dump_pcm.extend_from_slice(&stereo);
         }
         #[cfg(all(windows, not(test)))]
         {
@@ -840,7 +884,6 @@ impl HostAudio for RealAudio {
                 }
             }
             if let Some(player) = self.player.as_mut() {
-                let stereo = downmix_51_to_stereo_with_gain(samples, audio_gain());
                 player.submit_stereo(&stereo);
             }
         }
