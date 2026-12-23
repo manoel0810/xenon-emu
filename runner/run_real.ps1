@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Executa o emulador Xenon-Emu em modo de Teste Real (janela 720p HD ou headless),
     com escolha de backend GPU (`sw` ou `wgpu`), captura de frames PNG/BMP e métricas GPU.

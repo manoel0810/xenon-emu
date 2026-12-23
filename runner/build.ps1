@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Script de compilacao do Xenon-Emu (Release ou Debug).
 .EXAMPLE
