@@ -187,14 +187,20 @@ impl KernelDispatcher {
             // 0x021C: XUsbcamSetConfig | 0x021D: XUsbcamGetState | 0x0221: XUsbcamGetView
             0x021C | 0x021D | 0x0221 => 0,
 
-            // 0x0224: XMACreateContext(context_out_ptr) -> STATUS_NO_MEMORY (no hardware XMA decoder yet)
-            // Returning an error prevents XAudio2 from installing an uninitialized XMA context that traps on 0 Hz.
+            // 0x0224: XMACreateContext(context_out_ptr) -> STATUS_SUCCESS (0)
+            // Xenia xboxkrnl_audio_xma.cc: allocates a 64-byte aligned XMA_CONTEXT_DATA and writes its address to *context_out_ptr.
             0x0224 => {
                 let out_ptr = args.first().copied().unwrap_or(0) & 0xFFFF_FFFF;
-                if out_ptr != 0 {
-                    let _ = bus.write_u32(out_ptr, 0);
+                if out_ptr == 0 {
+                    return Some(0xC000_000D);
                 }
-                0xC000_0017 // STATUS_NO_MEMORY
+                let ctx_addr = (self.valloc_bump + 63) & !63;
+                self.valloc_bump = ctx_addr + 64;
+                for off in (0..64u64).step_by(4) {
+                    let _ = bus.write_u32(ctx_addr + off, 0);
+                }
+                let _ = bus.write_u32(out_ptr, ctx_addr as u32);
+                0
             }
             // 0x0226: XMAReleaseContext(context_ptr) -> 0
             0x0226 => 0,

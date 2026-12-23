@@ -502,11 +502,16 @@ pub fn run(
         }
 
         // 5c. XAudio2 render driver callbacks (XAudioRegisterRenderDriverClient, #0x01F3):
-        // 256 samples @ 48 kHz = 5.333 ms per audio frame. Pace by wall-clock time so pitch stays
-        // true to 48 kHz regardless of host FPS (or once per frame in headless mode), and keep at
-        // most one callback in flight per client to avoid overlapping KPCR/stack slots.
+        // Opt-in via XENON_AUDIO=1 while the hardware XMA2 context decoder is not yet implemented,
+        // because XMA2 voices in dash.xex trap on 0 Hz sample rate inside IXMAEffect::Process
+        // while holding the XAudio critical section (0x9294E270).
         const AUDIO_FRAME_PERIOD: std::time::Duration = std::time::Duration::from_micros(5_333);
-        let audio_due = if diag.headless {
+        let audio_enabled = std::env::var("XENON_AUDIO")
+            .ok()
+            .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"));
+        let audio_due = if !audio_enabled {
+            false
+        } else if diag.headless {
             true
         } else {
             let now = std::time::Instant::now();
