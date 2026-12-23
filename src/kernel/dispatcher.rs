@@ -82,6 +82,7 @@ pub struct KernelDispatcher {
     pub gpu_identifier_ptr: u64,
     pub gamepad_state: crate::kernel::input::XInputGamepad,
     pub gamepad_packet_number: u32,
+    pub keystroke_tracker: crate::kernel::input::KeystrokeTracker,
     pub pending_threads: Vec<PendingThread>,
     pub vfs_files: HashMap<String, Vec<u8>>,
     /// Loaded modules and their loader data entries (XexGetModuleHandle / XexGetModuleSection).
@@ -148,6 +149,7 @@ impl KernelDispatcher {
             gpu_identifier_ptr: 0,
             gamepad_state: crate::kernel::input::XInputGamepad::default(),
             gamepad_packet_number: 1,
+            keystroke_tracker: crate::kernel::input::KeystrokeTracker::new(),
             pending_threads: Vec::new(),
             vfs_files: HashMap::new(),
             modules: super::modules::ModuleTable::default(),
@@ -433,17 +435,11 @@ impl KernelDispatcher {
     }
 
     pub fn update_gamepad(&mut self, gamepad: crate::kernel::input::XInputGamepad) {
-        if self.gamepad_state.w_buttons != gamepad.w_buttons
-            || self.gamepad_state.b_left_trigger != gamepad.b_left_trigger
-            || self.gamepad_state.b_right_trigger != gamepad.b_right_trigger
-            || self.gamepad_state.s_thumb_lx != gamepad.s_thumb_lx
-            || self.gamepad_state.s_thumb_ly != gamepad.s_thumb_ly
-            || self.gamepad_state.s_thumb_rx != gamepad.s_thumb_rx
-            || self.gamepad_state.s_thumb_ry != gamepad.s_thumb_ry
-        {
+        if self.gamepad_state != gamepad {
             self.gamepad_packet_number = self.gamepad_packet_number.wrapping_add(1);
             self.gamepad_state = gamepad;
         }
+        self.keystroke_tracker.update(0, &gamepad, std::time::Instant::now());
 
         let pad = crate::host::PadState {
             w_buttons: gamepad.w_buttons,
@@ -459,18 +455,22 @@ impl KernelDispatcher {
     }
 
     pub fn update_pad_state(&mut self, slot: u32, pad: crate::host::PadState) {
-        if slot == 0 {
-            let gp = crate::kernel::input::XInputGamepad {
-                w_buttons: pad.w_buttons,
-                b_left_trigger: pad.b_left_trigger,
-                b_right_trigger: pad.b_right_trigger,
-                s_thumb_lx: pad.s_thumb_lx,
-                s_thumb_ly: pad.s_thumb_ly,
-                s_thumb_rx: pad.s_thumb_rx,
-                s_thumb_ry: pad.s_thumb_ry,
-            };
-            self.update_gamepad(gp);
-        } else {
+        let gp = crate::kernel::input::XInputGamepad {
+            w_buttons: pad.w_buttons,
+            b_left_trigger: pad.b_left_trigger,
+            b_right_trigger: pad.b_right_trigger,
+            s_thumb_lx: pad.s_thumb_lx,
+            s_thumb_ly: pad.s_thumb_ly,
+            s_thumb_rx: pad.s_thumb_rx,
+            s_thumb_ry: pad.s_thumb_ry,
+        };
+        if slot == 0 && self.gamepad_state != gp {
+            self.gamepad_packet_number = self.gamepad_packet_number.wrapping_add(1);
+            self.gamepad_state = gp;
+        }
+        if slot < 4 {
+            let effective_gp = if pad.connected { gp } else { crate::kernel::input::XInputGamepad::default() };
+            self.keystroke_tracker.update(slot, &effective_gp, std::time::Instant::now());
             self.host.input().set_virtual_pad(slot, pad);
         }
     }

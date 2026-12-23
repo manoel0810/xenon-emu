@@ -7,6 +7,8 @@ use xenon_emu::cpu::{Cpu, StepResult};
 use xenon_emu::diag::{self, profile::Profiler, trace::TrapRing};
 use xenon_emu::gpu::display::resolve_path;
 use xenon_emu::gpu::{capture_backend_frame, GpuDisplay, RingBuffer, XenosGpu, XENOS_HEIGHT, XENOS_WIDTH};
+use xenon_emu::host::PadState;
+use xenon_emu::kernel::input::{GamepadManager, XInputGamepad};
 
 use super::boot::Boot;
 use super::threads::{begin_dpc_call, begin_entry_call, end_entry_call, EntryFrame, ENTRY_RETURN_ORDINAL, bind_kthread, timer_dpc_thread, callback_stack_top, dynamic_thread_stack_top, end_dpc_call, interrupt_callback_thread, setup_kpcr, DpcFrame, GuestThread, DPC_RETURN_ORDINAL, DYNAMIC_STACK_SIZE};
@@ -66,6 +68,13 @@ pub fn run(
     let capture_file: Option<PathBuf> = diag.capture_file.as_ref().map(PathBuf::from);
     let mut last_captured_swap = 0u64;
     let mut captures_written = 0u64;
+    // Physical XInput controller manager when running in `wgpu` or headless mode
+    // (`sw` mode already owns one inside `GpuDisplay`).
+    let mut standalone_gamepad_mgr = if display.is_none() {
+        Some(GamepadManager::new())
+    } else {
+        None
+    };
     let mut frame = 0u64;
     while wgpu_window
         .as_ref()
@@ -154,10 +163,64 @@ pub fn run(
             });
         }
 
-        // 2. Feed live unified gamepad state (USB controller or keyboard) into HLE Kernel
+        // 2. Feed live unified gamepad state (physical XInput ports 0..4 + keyboard fallback on port 0) into HLE Kernel
         if let Some(d) = display.as_mut() {
-            let gp_state = d.get_current_gamepad_state();
-            kernel.update_gamepad(gp_state);
+            let gp0 = d.get_current_gamepad_state();
+            kernel.update_gamepad(gp0);
+            for slot in 1..4u32 {
+                let pad = match d.gamepad_mgr.poll(slot) {
+                    Some(st) => PadState {
+                        w_buttons: st.gamepad.w_buttons,
+                        b_left_trigger: st.gamepad.b_left_trigger,
+                        b_right_trigger: st.gamepad.b_right_trigger,
+                        s_thumb_lx: st.gamepad.s_thumb_lx,
+                        s_thumb_ly: st.gamepad.s_thumb_ly,
+                        s_thumb_rx: st.gamepad.s_thumb_rx,
+                        s_thumb_ry: st.gamepad.s_thumb_ry,
+                        connected: true,
+                    },
+                    None => PadState::default(),
+                };
+                kernel.update_pad_state(slot, pad);
+            }
+        } else {
+            let kb_gp = wgpu_window
+                .as_ref()
+                .map_or_else(XInputGamepad::default, WgpuWindow::keyboard_gamepad_state);
+            for slot in 0..4u32 {
+                let phys = standalone_gamepad_mgr
+                    .as_mut()
+                    .and_then(|mgr| mgr.poll(slot))
+                    .map(|st| st.gamepad);
+                let pad = if slot == 0 {
+                    let base = phys.unwrap_or_default();
+                    PadState {
+                        w_buttons: base.w_buttons | kb_gp.w_buttons,
+                        b_left_trigger: base.b_left_trigger.max(kb_gp.b_left_trigger),
+                        b_right_trigger: base.b_right_trigger.max(kb_gp.b_right_trigger),
+                        s_thumb_lx: if base.s_thumb_lx != 0 { base.s_thumb_lx } else { kb_gp.s_thumb_lx },
+                        s_thumb_ly: if base.s_thumb_ly != 0 { base.s_thumb_ly } else { kb_gp.s_thumb_ly },
+                        s_thumb_rx: if base.s_thumb_rx != 0 { base.s_thumb_rx } else { kb_gp.s_thumb_rx },
+                        s_thumb_ry: if base.s_thumb_ry != 0 { base.s_thumb_ry } else { kb_gp.s_thumb_ry },
+                        connected: true,
+                    }
+                } else {
+                    match phys {
+                        Some(gp) => PadState {
+                            w_buttons: gp.w_buttons,
+                            b_left_trigger: gp.b_left_trigger,
+                            b_right_trigger: gp.b_right_trigger,
+                            s_thumb_lx: gp.s_thumb_lx,
+                            s_thumb_ly: gp.s_thumb_ly,
+                            s_thumb_rx: gp.s_thumb_rx,
+                            s_thumb_ry: gp.s_thumb_ry,
+                            connected: true,
+                        },
+                        None => PadState::default(),
+                    }
+                };
+                kernel.update_pad_state(slot, pad);
+            }
         }
 
         // 3. Interleave continuous guest execution of genuine dashboard threads

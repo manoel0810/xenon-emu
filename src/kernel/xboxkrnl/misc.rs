@@ -100,8 +100,8 @@ impl KernelDispatcher {
             // 0x01A5: __C_specific_handler
             0x01A5 => 0,
 
-            // 0x01E7: XInputdWriteState | 0x01E8: XInputdNotify
-            0x01E7 | 0x01E8 => 0,
+            // 0x01E7: XInputdWriteState | 0x01E8: XInputdNotify | 0x01EF: XInputdSetRFPowerMode
+            0x01E7 | 0x01E8 | 0x01EF => 0,
 
             // 0x01F2: XAudioRenderDriverInitialize | 0x01F6: XAudioRenderDriverLock | 0x01FA: XAudioBeginDigitalBypassMode |
             // 0x01FB: XAudioEndDigitalBypassMode | 0x01FC: XAudioSubmitDigitalPacket | 0x0200: XAudioSetSpeakerConfig |

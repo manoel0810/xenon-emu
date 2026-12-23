@@ -4,6 +4,7 @@
 //! can pump window events without blocking, while `WgpuBackend` presents the GPU-resident
 //! frontbuffer directly onto the swapchain at 60 FPS with zero CPU 1280×720 copy.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +18,13 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use xenon_emu::gpu::hw::{WgpuBackend, WgpuContext, WgpuPresenter};
 use xenon_emu::gpu::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
+use xenon_emu::kernel::input::{
+    XInputGamepad, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
+    XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
+    XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
+    XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_START,
+    XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y,
+};
 
 struct WindowState {
     title: String,
@@ -24,6 +32,7 @@ struct WindowState {
     open: bool,
     pending_resize: Option<(u32, u32)>,
     pending_capture: bool,
+    pressed_keys: HashSet<KeyCode>,
 }
 
 impl ApplicationHandler for WindowState {
@@ -51,12 +60,23 @@ impl ApplicationHandler for WindowState {
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 self.pending_resize = Some((size.width, size.height));
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed
-                    && !event.repeat
-                    && event.physical_key == PhysicalKey::Code(KeyCode::F12) =>
-            {
-                self.pending_capture = true;
+            WindowEvent::Focused(false) => {
+                self.pressed_keys.clear();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    match event.state {
+                        ElementState::Pressed => {
+                            if !event.repeat && code == KeyCode::F12 {
+                                self.pending_capture = true;
+                            }
+                            self.pressed_keys.insert(code);
+                        }
+                        ElementState::Released => {
+                            self.pressed_keys.remove(&code);
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -80,6 +100,7 @@ impl WgpuWindow {
             open: true,
             pending_resize: None,
             pending_capture: false,
+            pressed_keys: HashSet::new(),
         };
         // Pump once so `ApplicationHandler::resumed` creates the native window.
         let _ = event_loop.pump_app_events(Some(Duration::ZERO), &mut state);
@@ -134,5 +155,62 @@ impl WgpuWindow {
     /// Returns `true` once per `F12` keypress requesting a live GPU screenshot.
     pub fn take_capture_request(&mut self) -> bool {
         std::mem::take(&mut self.state.pending_capture)
+    }
+
+    /// Maps currently held keyboard keys into an Xbox 360 gamepad state (fallback / merged with XInput).
+    pub fn keyboard_gamepad_state(&self) -> XInputGamepad {
+        let down = |k: KeyCode| self.state.pressed_keys.contains(&k);
+        let mut gp = XInputGamepad::default();
+
+        if down(KeyCode::Space) || down(KeyCode::Enter) {
+            gp.w_buttons |= XINPUT_GAMEPAD_A;
+        }
+        if down(KeyCode::Backspace) || down(KeyCode::Escape) {
+            gp.w_buttons |= XINPUT_GAMEPAD_B;
+        }
+        if down(KeyCode::KeyX) {
+            gp.w_buttons |= XINPUT_GAMEPAD_X;
+        }
+        if down(KeyCode::KeyY) {
+            gp.w_buttons |= XINPUT_GAMEPAD_Y;
+        }
+        if down(KeyCode::ArrowLeft) || down(KeyCode::KeyA) {
+            gp.w_buttons |= XINPUT_GAMEPAD_DPAD_LEFT;
+        }
+        if down(KeyCode::ArrowRight) || down(KeyCode::KeyD) {
+            gp.w_buttons |= XINPUT_GAMEPAD_DPAD_RIGHT;
+        }
+        if down(KeyCode::ArrowUp) || down(KeyCode::KeyW) {
+            gp.w_buttons |= XINPUT_GAMEPAD_DPAD_UP;
+        }
+        if down(KeyCode::ArrowDown) || down(KeyCode::KeyS) {
+            gp.w_buttons |= XINPUT_GAMEPAD_DPAD_DOWN;
+        }
+        if down(KeyCode::KeyQ) {
+            gp.w_buttons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        }
+        if down(KeyCode::KeyE) {
+            gp.w_buttons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        }
+        if down(KeyCode::KeyZ) {
+            gp.b_left_trigger = 255;
+        }
+        if down(KeyCode::KeyV) {
+            gp.b_right_trigger = 255;
+        }
+        if down(KeyCode::Home) || down(KeyCode::F1) || down(KeyCode::BracketRight) {
+            gp.w_buttons |= XINPUT_GAMEPAD_START;
+        }
+        if down(KeyCode::Backslash) || down(KeyCode::F2) || down(KeyCode::Delete) {
+            gp.w_buttons |= XINPUT_GAMEPAD_BACK;
+        }
+        if down(KeyCode::ShiftLeft) {
+            gp.w_buttons |= XINPUT_GAMEPAD_LEFT_THUMB;
+        }
+        if down(KeyCode::ShiftRight) {
+            gp.w_buttons |= XINPUT_GAMEPAD_RIGHT_THUMB;
+        }
+
+        gp
     }
 }
