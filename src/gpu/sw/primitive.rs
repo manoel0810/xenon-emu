@@ -15,20 +15,13 @@
 //! Deviation (documented): with clipping enabled, triangles are clipped only against the near/far planes and W > 0;
 //! X/Y are not clipped (the console's guard band) and the scissor limits the rasterized area.
 
-use crate::gpu::shader_interp::Vec4;
+pub use crate::gpu::registers::{
+    PA_CL_CLIP_CNTL, PA_CL_VPORT_XOFFSET, PA_CL_VPORT_XSCALE, PA_CL_VPORT_YOFFSET,
+    PA_CL_VPORT_YSCALE, PA_CL_VPORT_ZOFFSET, PA_CL_VPORT_ZSCALE, PA_CL_VTE_CNTL,
+    PA_SC_WINDOW_OFFSET, PA_SU_SC_MODE_CNTL, PA_SU_VTX_CNTL,
+};
+use super::shader_interp::Vec4;
 use crate::memory::MemoryBus;
-
-pub const PA_CL_VTE_CNTL: u32 = 0x2206;
-pub const PA_CL_VPORT_XSCALE: u32 = 0x210F;
-pub const PA_CL_VPORT_XOFFSET: u32 = 0x2110;
-pub const PA_CL_VPORT_YSCALE: u32 = 0x2111;
-pub const PA_CL_VPORT_YOFFSET: u32 = 0x2112;
-pub const PA_CL_VPORT_ZSCALE: u32 = 0x2113;
-pub const PA_CL_VPORT_ZOFFSET: u32 = 0x2114;
-pub const PA_CL_CLIP_CNTL: u32 = 0x2204;
-const PA_SU_SC_MODE_CNTL: u32 = 0x2205;
-const PA_SC_WINDOW_OFFSET: u32 = 0x2080;
-const PA_SU_VTX_CNTL: u32 = 0x2302;
 
 /// A vertex shader output: clip-space position (after the VTX_*_FMT corrections) and interpolators.
 #[derive(Debug, Clone, PartialEq)]

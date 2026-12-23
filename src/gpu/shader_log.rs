@@ -5,18 +5,13 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use crate::gpu::ucode::ShaderType;
+pub use crate::gpu::ucode::{shader_hash, ShaderType};
 use crate::gpu::ucode_disasm::disassemble;
 
 pub struct ShaderLog {
     print: bool,
     dump_dir: Option<PathBuf>,
     seen: HashSet<(u32, u64)>,
-}
-
-/// FNV-1a over the dwords: the shader's identity in the log and the dump file name.
-pub fn shader_hash(words: &[u32]) -> u64 {
-    words.iter().flat_map(|w| w.to_be_bytes()).fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
 }
 
 impl ShaderLog {

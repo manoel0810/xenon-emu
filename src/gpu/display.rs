@@ -128,6 +128,9 @@ pub fn tiled_offset_2d_xenia(x: u32, y: u32, pitch_h: u32, pitch_v: u32, log2_bp
 #[inline(always)]
 pub fn xg_untile_variant(x: u32, y: u32, w: u32, mode: usize) -> u32 {
     let aligned_width = (w + 31) & !31;
+    if mode == 0 {
+        return crate::gpu::tiling::tiled_offset_2d(x, y, aligned_width, 2);
+    }
     let log_bpp = 2u32; // 32-bpp = 4 bytes
     let macro_val = ((x >> 5) + (y >> 5) * (aligned_width >> 5)) << (log_bpp + 7);
     let micro = ((x & 7) + ((y & 6) << 2)) << log_bpp;
@@ -159,6 +162,15 @@ pub fn xg_untile_variant(x: u32, y: u32, w: u32, mode: usize) -> u32 {
         + ((y & 16) << 7)
         + bank) >> log_bpp;
     result
+}
+
+/// Safely reads a native-endian `u32` at dword index `idx` from a raw byte buffer without
+/// requiring 4-byte pointer alignment.
+#[inline(always)]
+fn read_dump_u32(dump: &[u8], idx: usize) -> Option<u32> {
+    let off = idx.checked_mul(4)?;
+    let bytes = dump.get(off..off + 4)?;
+    Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 /// Decodes Big-Endian 32-bit guest pixel into host 0x00RRGGBB format
@@ -722,34 +734,32 @@ impl GpuDisplay {
     ) {
         if self.buffer_source == BufferSource::HardwareCalibrated {
             if let Some(ref dump) = self.calibrated_fb {
-                let dump_u32: &[u32] = unsafe {
-                    std::slice::from_raw_parts(
-                        dump.as_ptr() as *const u32,
-                        dump.len() / 4,
-                    )
-                };
-                let total = self.framebuffer.len().min(dump_u32.len());
+                let dump_len_u32 = dump.len() / 4;
+                let total = self.framebuffer.len().min(dump_len_u32);
                 match self.untile_mode {
                     UntileMode::XeniaMorton => {
                         for (linear_idx, &tiled_idx) in self.untile_lut_xenia.iter().enumerate() {
-                            if linear_idx < total && tiled_idx < dump_u32.len() {
-                                let raw = dump_u32[tiled_idx];
-                                self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
+                            if linear_idx < total {
+                                if let Some(raw) = read_dump_u32(dump, tiled_idx) {
+                                    self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
+                                }
                             }
                         }
                     }
                     UntileMode::XenosVariant0 => {
                         for (linear_idx, &tiled_idx) in self.untile_lut_var0.iter().enumerate() {
-                            if linear_idx < total && tiled_idx < dump_u32.len() {
-                                let raw = dump_u32[tiled_idx];
-                                self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
+                            if linear_idx < total {
+                                if let Some(raw) = read_dump_u32(dump, tiled_idx) {
+                                    self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
+                                }
                             }
                         }
                     }
                     UntileMode::Linear => {
                         for linear_idx in 0..total {
-                            let raw = dump_u32[linear_idx];
-                            self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
+                            if let Some(raw) = read_dump_u32(dump, linear_idx) {
+                                self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
+                            }
                         }
                     }
                 }
@@ -769,13 +779,7 @@ impl GpuDisplay {
                 for (linear_idx, &tiled_idx) in self.untile_lut_xenia.iter().enumerate() {
                     let off = frontbuffer_addr + (tiled_idx as u64 * 4);
                     if let Ok(raw) = bus.read_u32(off) {
-                        if raw != 0 {
-                            self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
-                        } else if linear_idx < gpu_color_buffer.len() && gpu_color_buffer[linear_idx] != 0 {
-                            self.framebuffer[linear_idx] = gpu_color_buffer[linear_idx];
-                        } else {
-                            self.framebuffer[linear_idx] = 0x000E141E; // Dark Carbon
-                        }
+                        self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
                     }
                 }
             }
@@ -783,13 +787,7 @@ impl GpuDisplay {
                 for (linear_idx, &tiled_idx) in self.untile_lut_var0.iter().enumerate() {
                     let off = frontbuffer_addr + (tiled_idx as u64 * 4);
                     if let Ok(raw) = bus.read_u32(off) {
-                        if raw != 0 {
-                            self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
-                        } else if linear_idx < gpu_color_buffer.len() && gpu_color_buffer[linear_idx] != 0 {
-                            self.framebuffer[linear_idx] = gpu_color_buffer[linear_idx];
-                        } else {
-                            self.framebuffer[linear_idx] = 0x000E141E;
-                        }
+                        self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
                     }
                 }
             }
@@ -797,13 +795,7 @@ impl GpuDisplay {
                 for linear_idx in 0..total {
                     let off = frontbuffer_addr + (linear_idx as u64 * 4);
                     if let Ok(raw) = bus.read_u32(off) {
-                        if raw != 0 {
-                            self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
-                        } else if linear_idx < gpu_color_buffer.len() && gpu_color_buffer[linear_idx] != 0 {
-                            self.framebuffer[linear_idx] = gpu_color_buffer[linear_idx];
-                        } else {
-                            self.framebuffer[linear_idx] = 0x000E141E;
-                        }
+                        self.framebuffer[linear_idx] = decode_pixel(raw, self.color_swizzle);
                     }
                 }
             }
@@ -819,22 +811,17 @@ impl GpuDisplay {
     ) {
         if self.buffer_source == BufferSource::HardwareCalibrated {
             if let Some(ref dump) = self.calibrated_fb {
-                let dump_u32: &[u32] = unsafe {
-                    std::slice::from_raw_parts(
-                        dump.as_ptr() as *const u32,
-                        dump.len() / 4,
-                    )
-                };
                 for (linear_idx, &tiled_idx) in self.untile_lut_var0.iter().enumerate() {
-                    if linear_idx < self.framebuffer.len() && tiled_idx < dump_u32.len() {
-                        let raw = dump_u32[tiled_idx];
-                        if raw != 0 {
-                            let c = decode_pixel(raw, self.color_swizzle);
-                            let bg = self.framebuffer[linear_idx];
-                            let r = (((c >> 16) & 0xFF) + ((bg >> 16) & 0xFF) * 2) / 3;
-                            let g = (((c >> 8) & 0xFF) + ((bg >> 8) & 0xFF) * 2) / 3;
-                            let b = ((c & 0xFF) + (bg & 0xFF) * 2) / 3;
-                            self.framebuffer[linear_idx] = (r << 16) | (g << 8) | b;
+                    if linear_idx < self.framebuffer.len() {
+                        if let Some(raw) = read_dump_u32(dump, tiled_idx) {
+                            if raw != 0 {
+                                let c = decode_pixel(raw, self.color_swizzle);
+                                let bg = self.framebuffer[linear_idx];
+                                let r = (((c >> 16) & 0xFF) + ((bg >> 16) & 0xFF) * 2) / 3;
+                                let g = (((c >> 8) & 0xFF) + ((bg >> 8) & 0xFF) * 2) / 3;
+                                let b = ((c & 0xFF) + (bg & 0xFF) * 2) / 3;
+                                self.framebuffer[linear_idx] = (r << 16) | (g << 8) | b;
+                            }
                         }
                     }
                 }
@@ -1896,6 +1883,40 @@ fn draw_button_circle(fb: &mut [u32], w: usize, h: usize, cx: usize, cy: usize, 
                 } else if dist <= r + 1.0 {
                     fb[py * w + px] = 0x00FFFFFF; // White rim
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_dump_u32_handles_unaligned_slices_and_bounds() {
+        let mut backing = vec![0xAAu8];
+        backing.extend_from_slice(&0x1122_3344u32.to_ne_bytes());
+        backing.extend_from_slice(&0x5566_7788u32.to_ne_bytes());
+        let unaligned = &backing[1..];
+        assert_eq!(read_dump_u32(unaligned, 0), Some(0x1122_3344));
+        assert_eq!(read_dump_u32(unaligned, 1), Some(0x5566_7788));
+        assert_eq!(read_dump_u32(unaligned, 2), None);
+    }
+
+    #[test]
+    fn decode_pixel_preserves_genuine_black() {
+        assert_eq!(decode_pixel(0x0000_0000, ColorSwizzle::Argb), 0x0000_0000);
+        assert_eq!(decode_pixel(0x0000_0000, ColorSwizzle::Bgra), 0x0000_0000);
+    }
+
+    #[test]
+    fn xg_untile_variant_mode0_matches_canonical_tiled_offset_2d() {
+        for y in [0, 1, 7, 8, 16, 31, 32, 719] {
+            for x in [0, 1, 7, 8, 16, 31, 32, 1279] {
+                assert_eq!(
+                    xg_untile_variant(x, y, 1280, 0),
+                    crate::gpu::tiling::tiled_offset_2d(x, y, 1280, 2)
+                );
             }
         }
     }

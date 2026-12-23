@@ -1,14 +1,17 @@
-use crate::gpu::draw_log::{DrawInitiator, DrawLog};
-use crate::gpu::edram::{Edram, RenderState, EDRAM_MODE_COPY, RB_MODECONTROL};
+use crate::gpu::backend::GpuBackend;
+use crate::gpu::descriptors::{draw_indices, DrawInitiator};
+use crate::gpu::draw_log::DrawLog;
 use crate::gpu::pm4::*;
-use crate::gpu::primitive::{assemble_primitives, clip_position, clip_triangle, project, ScreenVertex, Vertex};
-use crate::gpu::rasterizer::rasterize_triangle;
+use crate::gpu::registers::{
+    BOOL_CONSTANTS, COHER_STATUS_HOST, FETCH_CONSTANTS, FLOAT_CONSTANTS, LOOP_CONSTANTS,
+    RB_MODECONTROL, SCRATCH_ADDR, SCRATCH_REG0, SCRATCH_UMSK, VGT_EVENT_INITIATOR,
+    WRITEBACK_SIZE, WRITEBACK_START,
+};
 use crate::gpu::ring_buffer::RingBuffer;
-use crate::gpu::shader_env::GpuShaderEnv;
-use crate::gpu::shader_exec::draw_indices;
-use crate::gpu::shader_interp::{CompiledShader, ShaderState};
-use crate::gpu::texture::GpuTextureSampler;
-use crate::gpu::ucode::ShaderType;
+use crate::gpu::sw::edram::EDRAM_MODE_COPY;
+use crate::gpu::sw::SoftwareBackend;
+use crate::gpu::trace::GpuTrace;
+use crate::gpu::ucode::{shader_hash, ShaderType};
 use crate::memory::MemoryBus;
 use std::collections::HashMap;
 
@@ -32,13 +35,15 @@ pub struct IbFrame {
     pub pos: usize,
 }
 
-/// ATI Xenos (Xbox 360) Command Processor and Graphics Engine
+/// ATI Xenos (Xbox 360) Command Processor delegating rendering/resolves to a `GpuBackend`.
 pub struct XenosGpu {
     /// Host-side color buffer the display falls back to when no frontbuffer is known; the GPU never writes it (the
     /// guest's own resolves fill the frontbuffer in guest memory).
     pub color_buffer: Vec<u32>,
-    /// The EDRAM (render targets and resolves, Phase 4.5).
-    pub edram: Edram,
+    /// Active rendering backend (`SoftwareBackend` reference oracle by default, or `NullBackend` / future `WgpuBackend`).
+    pub backend: Box<dyn GpuBackend>,
+    /// Optional command trace recorder (off by default; enabled via `start_trace`).
+    pub trace: Option<GpuTrace>,
     /// Execution counters
     pub packets_executed: u64,
     /// Real Xenos opcodes (as emitted by the Direct3D driver in the dash) seen so far, by opcode value
@@ -46,7 +51,7 @@ pub struct XenosGpu {
     /// GPU counter (Xenia `counter_`): written by EVENT_WRITE_SHD when bit 31 of the initiator is set;
     /// incremented once per vblank (`mark_vblank`) and per XE_SWAP.
     pub gpu_counter: u32,
-    /// Draws submitted with the real DRAW_INDX_2 / DRAW_INDX opcodes (not rasterised yet: the dash shaders are Xenos microcode)
+    /// Draws submitted with the real DRAW_INDX_2 / DRAW_INDX opcodes
     pub real_draws: u64,
     /// CPU numbers of CP interrupts raised by PM4 INTERRUPT packets, not yet delivered to the guest's graphics
     /// interrupt callback (delivered by the frame loop with source = 1).
@@ -76,15 +81,19 @@ pub struct XenosGpu {
     pub shader_log: Option<crate::gpu::shader_log::ShaderLog>,
     /// XENON_SHADER_EXEC state (None when off).
     pub shader_exec: Option<crate::gpu::shader_exec::ShaderExec>,
-    /// XENON_RASTER_PROFILE: host time spent per pixel shader (draws, seconds) and in resolves; None when off.
-    pub raster_profile: Option<(HashMap<u64, (u64, f64)>, u64, f64)>,
 }
 
 impl XenosGpu {
     pub fn new() -> Self {
+        Self::with_backend(Box::new(SoftwareBackend::from_config()))
+    }
+
+    /// Creates a Command Processor backed by an explicit `GpuBackend` (e.g., `SoftwareBackend`, `NullBackend`, or HW).
+    pub fn with_backend(backend: Box<dyn GpuBackend>) -> Self {
         Self {
             color_buffer: vec![0u32; XENOS_WIDTH * XENOS_HEIGHT],
-            edram: Edram::new(),
+            backend,
+            trace: None,
             packets_executed: 0,
             real_opcode_counts: HashMap::new(),
             gpu_counter: 0,
@@ -103,8 +112,17 @@ impl XenosGpu {
             draw_log: crate::diag::config().draw_log.then(DrawLog::new),
             shader_log: crate::gpu::shader_log::ShaderLog::from_config(),
             shader_exec: crate::diag::config().shader_exec.map(crate::gpu::shader_exec::ShaderExec::new),
-            raster_profile: crate::diag::config().raster_profile.then(|| (HashMap::new(), 0, 0.0)),
         }
+    }
+
+    /// Begins recording GPU commands and initial register state into `self.trace`.
+    pub fn start_trace(&mut self, bus: &MemoryBus) {
+        self.trace = Some(GpuTrace::capture_initial_regs(bus));
+    }
+
+    /// Stops recording and returns the captured `GpuTrace`, if any.
+    pub fn take_trace(&mut self) -> Option<GpuTrace> {
+        self.trace.take()
     }
 
     /// Executes all pending PM4 packets in the Primary Ring Buffer
@@ -207,9 +225,12 @@ impl XenosGpu {
     }
 
     /// A register write from the command processor (Xenia CommandProcessor::WriteRegister): stores it in the
-    /// shared register file, bus.gpu_regs.
+    /// shared register file, bus.gpu_regs, and notifies the active backend.
     pub fn write_register(&mut self, reg: u32, val: u32, bus: &mut MemoryBus) {
         bus.gpu_regs.set(reg, val);
+        if let Some(trace) = self.trace.as_mut() {
+            trace.record_register_write(reg, val);
+        }
         // HandleSpecialRegisterWrite
         if (SCRATCH_REG0..SCRATCH_REG0 + 8).contains(&reg) {
             // scratch register writeback: enabled registers are also stored at SCRATCH_ADDR + 4 * n
@@ -222,6 +243,7 @@ impl XenosGpu {
             // marks the range dirty; the next WAIT_REG_MEM on it makes it coherent
             bus.gpu_regs.set(reg, val | 0x8000_0000);
         }
+        self.backend.on_register_write(reg, val);
     }
 
     /// MakeCoherent: a pending COHER_STATUS_HOST request (status, bit 31) completes at once, as nothing is cached.
@@ -231,83 +253,47 @@ impl XenosGpu {
         }
     }
 
-    /// IM_LOAD / IM_LOAD_IMMEDIATE: makes `code` the active shader of `shader_type` (0 vertex, 1 pixel).
-    fn set_shader(&mut self, shader_type: u32, code: Vec<u32>) {
+    /// Loads active shader microcode for `shader_type` (0 vertex, 1 pixel) and forwards it to the backend.
+    pub(crate) fn load_shader_microcode(&mut self, shader_type: u32, code: Vec<u32>) {
         if let Some(log) = self.shader_log.as_mut() {
             log.loaded(shader_type, &code);
         }
+        if let Some(trace) = self.trace.as_mut() {
+            trace.record_shader_load(shader_type, &code);
+        }
+        let hash = shader_hash(&code);
         match shader_type {
-            0 => self.vertex_shader = code,
-            1 => self.pixel_shader = code,
+            0 => {
+                self.backend.set_shader(ShaderType::Vertex, hash, &code);
+                self.vertex_shader = code;
+            }
+            1 => {
+                self.backend.set_shader(ShaderType::Pixel, hash, &code);
+                self.pixel_shader = code;
+            }
             _ => {}
         }
     }
 
-    /// A DRAW packet (Xenia IssueDraw): with RB_MODECONTROL = kCopy a resolve (IssueCopy); otherwise the vertex
-    /// shader runs on the draw's indices and the primitives are clipped, projected and rasterized into EDRAM.
+    /// A DRAW packet (Xenia IssueDraw): with `RB_MODECONTROL = kCopy` delegates to `backend.issue_copy`;
+    /// otherwise decodes vertex indices and delegates to `backend.issue_draw`.
     pub fn draw(&mut self, bus: &mut MemoryBus, opcode: u8, data: &[u32]) {
+        if let Some(trace) = self.trace.as_mut() {
+            trace.record_draw(opcode, data);
+        }
         let dma = opcode == PM4_DRAW_INDX || opcode == PM4_DRAW_INDX_BIN;
         let di = DrawInitiator::decode(data.get(if dma { 1 } else { 0 }).copied().unwrap_or(0));
         if di.num_indices == 0 {
             return;
         }
         if bus.gpu_regs.get(RB_MODECONTROL) & 7 == EDRAM_MODE_COPY {
-            let start = std::time::Instant::now();
-            self.edram.resolve(bus);
-            if let Some((_, count, seconds)) = self.raster_profile.as_mut() {
-                *count += 1;
-                *seconds += start.elapsed().as_secs_f64();
-            }
+            self.backend.issue_copy(bus);
             return;
         }
-        if !crate::diag::config().raster {
+        let Ok(indices) = draw_indices(bus, opcode, data, di.num_indices) else {
             return;
-        }
-        let Some(state) = RenderState::from_registers(bus) else { return };
-        self.edram.check_formats(&state);
-        if !matches!(di.prim_type, 0x04 | 0x05 | 0x06 | 0x08 | 0x0D) {
-            self.edram.warn_once(format!("primitive type {}", di.prim_type));
-            return;
-        }
-        let Ok(indices) = draw_indices(bus, opcode, data, di.num_indices) else { return };
-        let mut sampler = GpuTextureSampler::new(bus);
-        // both shaders are decoded once per draw, with this draw's constants
-        let vertex_shader = CompiledShader::compile(&self.vertex_shader, ShaderType::Vertex, &GpuShaderEnv { bus, sampler: &mut sampler });
-        let pixel_shader = (!self.pixel_shader.is_empty())
-            .then(|| CompiledShader::compile(&self.pixel_shader, ShaderType::Pixel, &GpuShaderEnv { bus, sampler: &mut sampler }));
-        // pixel shaders without per-pixel control flow or addressing run on several pixels at once
-        let batch = pixel_shader.as_ref().and_then(|ps| ps.batch(&GpuShaderEnv { bus, sampler: &mut sampler }));
-        // the vertex shader runs once per distinct index
-        let mut shaded: HashMap<u32, Vertex> = HashMap::new();
-        let vertices: Vec<Vertex> = indices
-            .iter()
-            .map(|&index| {
-                shaded
-                    .entry(index)
-                    .or_insert_with(|| {
-                        let mut vs = ShaderState::default();
-                        vs.r[0][0] = index as f32;
-                        let mut env = GpuShaderEnv { bus, sampler: &mut sampler };
-                        let _ = vertex_shader.run(&mut vs, &mut env);
-                        Vertex { position: clip_position(bus, vs.exports.position.unwrap_or([0.0, 0.0, 0.0, 1.0])), interpolators: vs.exports.interpolators }
-                    })
-                    .clone()
-            })
-            .collect();
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let start = std::time::Instant::now();
-        for tri in assemble_primitives(di.prim_type, &vertices) {
-            let polygon: Vec<ScreenVertex> = clip_triangle(bus, &tri).iter().map(|v| project(bus, v)).collect();
-            for i in 1..polygon.len().saturating_sub(1) {
-                let tri = [polygon[0].clone(), polygon[i].clone(), polygon[i + 1].clone()];
-                rasterize_triangle(&mut self.edram, &state, &tri, bus, pixel_shader.as_ref(), batch.as_ref(), threads);
-            }
-        }
-        if let Some((draws, _, _)) = self.raster_profile.as_mut() {
-            let entry = draws.entry(crate::gpu::shader_log::shader_hash(&self.pixel_shader)).or_insert((0, 0.0));
-            entry.0 += 1;
-            entry.1 += start.elapsed().as_secs_f64();
-        }
+        };
+        self.backend.issue_draw(bus, di, &indices);
     }
 
     /// One vertical blank (Xenia GraphicsSystem::MarkVblank): advances the GPU counter. The frame loop then calls
@@ -395,16 +381,7 @@ impl XenosGpu {
                             };
 
                             let masked = current_val & mask;
-                            let satisfied = match function {
-                                0 => false,        // never
-                                1 => masked < reference,
-                                2 => masked <= reference,
-                                3 => masked == reference,
-                                4 => masked != reference,
-                                5 => masked >= reference,
-                                6 => masked > reference,
-                                _ => true,         // always
-                            };
+                            let satisfied = eval_compare(function, masked, reference);
 
                             // Not met: the CP stops here and executes this packet again on its next run (Xenia's CP
                             // thread polls/sleeps in place); the CPU threads in between can make it true.
@@ -451,10 +428,7 @@ impl XenosGpu {
                             let is_mem = (wait_info & 0x10) != 0;
                             let cur = if is_mem { gpu_load(bus, data[1]) } else { bus.gpu_regs.get(data[1]) };
                             let masked = cur & data[3];
-                            let ok = match wait_info & 7 {
-                                0 => false, 1 => masked < data[2], 2 => masked <= data[2], 3 => masked == data[2],
-                                4 => masked != data[2], 5 => masked >= data[2], 6 => masked > data[2], _ => true,
-                            };
+                            let ok = eval_compare(wait_info & 7, masked, data[2]);
                             if ok {
                                 if (wait_info & 0x100) != 0 { gpu_store(bus, data[4], data[5]); }
                                 else { self.write_register(data[4], data[5], bus); }
@@ -477,17 +451,10 @@ impl XenosGpu {
                         if data.first() == Some(&crate::kernel::video::SWAP_SIGNATURE) && data.len() >= 4 {
                             self.last_swap = Some((data[1], data[2], data[3]));
                             self.swaps += 1;
-                            if let Some((draws, resolves, resolve_seconds)) = self.raster_profile.as_ref() {
-                                if self.swaps % 100 == 0 {
-                                    let mut rows: Vec<_> = draws.iter().collect();
-                                    rows.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
-                                    let total: f64 = rows.iter().map(|r| r.1 .1).sum::<f64>() + resolve_seconds;
-                                    println!("  [RASTER PROFILE] {} swaps: {:.2} s ({} resolves {:.2} s)", self.swaps, total, resolves, resolve_seconds);
-                                    for (hash, (n, seconds)) in rows {
-                                        println!("    ps {:016x}: {} draws {:.2} s", hash, n, seconds);
-                                    }
-                                }
+                            if let Some(trace) = self.trace.as_mut() {
+                                trace.record_swap(data[1], data[2], data[3]);
                             }
+                            self.backend.issue_swap(bus, data[1], data[2], data[3]);
                         }
                         self.gpu_counter = self.gpu_counter.wrapping_add(1);
                     }
@@ -505,14 +472,14 @@ impl XenosGpu {
                         // [shader type (0 vertex, 1 pixel), start << 16 | size in dwords, microcode...]
                         let size = (word(1) & 0xFFFF) as usize;
                         let code = data.iter().skip(2).take(size).copied().collect();
-                        self.set_shader(word(0), code);
+                        self.load_shader_microcode(word(0), code);
                     }
                     PM4_IM_LOAD => {
                         // [physical address | shader type, start << 16 | size in dwords]
                         let address = (word(0) & 0x1FFF_FFFC) as u64;
                         let size = word(1) & 0xFFFF;
                         let code = (0..size).map(|i| bus.read_u32(address + 4 * i as u64).unwrap_or(0)).collect();
-                        self.set_shader(word(0) & 3, code);
+                        self.load_shader_microcode(word(0) & 3, code);
                     }
                     PM4_SET_CONSTANT => {
                         // [offset_type, values...]: index = bits 0..10, type = bits 16..23
@@ -550,10 +517,16 @@ impl XenosGpu {
                     PM4_SET_BIN_SELECT_HI => self.bin_select = (self.bin_select & 0xFFFF_FFFF) | (word(0) as u64) << 32,
                     PM4_SET_BIN_MASK => self.bin_mask = (word(0) as u64) << 32 | word(1) as u64,
                     PM4_SET_BIN_SELECT => self.bin_select = (word(0) as u64) << 32 | word(1) as u64,
-                    PM4_INVALIDATE_STATE | PM4_VIZ_QUERY | PM4_EVENT_WRITE_EXT
-                    | PM4_EVENT_WRITE_ZPD => {
-                        // Implemented by Xenia but with no effect yet on this software GPU (state invalidation, viz
-                        // queries, extents, z-pass counts: Phase 4).
+                    PM4_INVALIDATE_STATE => {
+                        let mask = word(0);
+                        if let Some(trace) = self.trace.as_mut() {
+                            trace.record_invalidate_state(mask);
+                        }
+                        self.backend.invalidate_state(mask);
+                    }
+                    PM4_VIZ_QUERY | PM4_EVENT_WRITE_EXT | PM4_EVENT_WRITE_ZPD => {
+                        // Implemented by Xenia but with no effect yet on this software GPU (viz queries, extents,
+                        // z-pass counts).
                     }
                     _ => {
                         // Unimplemented in Xenia too (HitUnimplementedOpcode); counted in real_opcode_counts.
@@ -567,13 +540,26 @@ impl XenosGpu {
 }
 
 
-const VGT_EVENT_INITIATOR: u32 = 0x21F9;
-const SCRATCH_UMSK: u32 = 0x01DC;
-const SCRATCH_ADDR: u32 = 0x01DD;
-const SCRATCH_REG0: u32 = 0x0578;
-const COHER_STATUS_HOST: u32 = 0x0A31;
-const WRITEBACK_START: u32 = 0x0A04;
-const WRITEBACK_SIZE: u32 = 0x0A05;
+impl Default for XenosGpu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Evaluates the 3-bit comparison function shared by `WAIT_REG_MEM` and `COND_WRITE`.
+#[inline(always)]
+fn eval_compare(function: u32, masked: u32, reference: u32) -> bool {
+    match function & 7 {
+        0 => false, // never
+        1 => masked < reference,
+        2 => masked <= reference,
+        3 => masked == reference,
+        4 => masked != reference,
+        5 => masked >= reference,
+        6 => masked > reference,
+        _ => true, // always
+    }
+}
 
 /// A 32-bit value the GPU moves between memory and itself with endian mode `endian & 3` (xenos::Endian, the low
 /// address bits), as the big-endian guest sees it. Xenia stores GpuSwap(v, endian) with a little-endian host store
@@ -601,20 +587,18 @@ fn gpu_load(bus: &MemoryBus, address: u32) -> u32 {
 /// First register of a SET_CONSTANT / LOAD_ALU_CONSTANT type (Xenia Write{ALU,Fetch,Bool,Loop,REGISTERS}Range*).
 fn constant_register_base(kind: u32) -> Option<u32> {
     match kind {
-        0 => Some(0x4000), // ALU
-        1 => Some(0x4800), // FETCH
-        2 => Some(0x4900), // BOOL
-        3 => Some(0x4908), // LOOP
+        0 => Some(FLOAT_CONSTANTS),
+        1 => Some(FETCH_CONSTANTS),
+        2 => Some(BOOL_CONSTANTS),
+        3 => Some(LOOP_CONSTANTS),
         4 => Some(0x2000), // REGISTERS
         _ => None,
     }
 }
 
-/// XENON_PM4_LOG=1 prints every PM4 packet the Command Processor executes (cached after first call).
+/// XENON_PM4_LOG=1 prints every PM4 packet the Command Processor executes.
 fn pm4_log_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::diag::config().pm4_log)
+    crate::diag::config().pm4_log
 }
 
 #[cfg(test)]
@@ -902,5 +886,45 @@ mod cp_tests {
         gpu.execute_packet(&mut bus, &t3(PM4_XE_SWAP, &[0x5357_4150, 0x0040_0000, 1280, 720])).unwrap();
         assert_eq!(gpu.last_swap, Some((0x0040_0000, 1280, 720)));
         assert_eq!(bus.read_u32(0x0040_0000).unwrap(), 0x1234_5678);
+    }
+
+    #[test]
+    fn cp_delegates_lifecycle_events_to_custom_backend() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct Counters {
+            reg_writes: u64,
+            shaders: u64,
+            draws: u64,
+            copies: u64,
+            swaps: u64,
+            invalidations: u64,
+        }
+        struct Spy(Rc<RefCell<Counters>>);
+        impl GpuBackend for Spy {
+            fn on_register_write(&mut self, _: u32, _: u32) { self.0.borrow_mut().reg_writes += 1; }
+            fn set_shader(&mut self, _: ShaderType, _: u64, _: &[u32]) { self.0.borrow_mut().shaders += 1; }
+            fn issue_draw(&mut self, _: &mut MemoryBus, _: DrawInitiator, _: &[u32]) { self.0.borrow_mut().draws += 1; }
+            fn issue_copy(&mut self, _: &mut MemoryBus) { self.0.borrow_mut().copies += 1; }
+            fn issue_swap(&mut self, _: &MemoryBus, _: u32, _: u32, _: u32) { self.0.borrow_mut().swaps += 1; }
+            fn invalidate_state(&mut self, _: u32) { self.0.borrow_mut().invalidations += 1; }
+        }
+
+        let counters = Rc::new(RefCell::new(Counters::default()));
+        let mut gpu = XenosGpu::with_backend(Box::new(Spy(Rc::clone(&counters))));
+        let mut bus = MemoryBus::new();
+
+        gpu.execute_packet(&mut bus, &Pm4Packet::Type0 { base_reg: RB_MODECONTROL, one_reg: false, values: vec![4] }).unwrap();
+        gpu.execute_packet(&mut bus, &t3(PM4_IM_LOAD_IMMEDIATE, &[0, 3, 1, 2, 3])).unwrap();
+        gpu.execute_packet(&mut bus, &t3(PM4_DRAW_INDX_2, &[0x0003_0088])).unwrap();
+        gpu.execute_packet(&mut bus, &Pm4Packet::Type0 { base_reg: RB_MODECONTROL, one_reg: false, values: vec![EDRAM_MODE_COPY] }).unwrap();
+        gpu.execute_packet(&mut bus, &t3(PM4_DRAW_INDX_2, &[0x0003_0088])).unwrap();
+        gpu.execute_packet(&mut bus, &t3(PM4_INVALIDATE_STATE, &[0xFF])).unwrap();
+        gpu.execute_packet(&mut bus, &t3(PM4_XE_SWAP, &[0x5357_4150, 0x0040_0000, 1280, 720])).unwrap();
+
+        let c = counters.borrow();
+        assert_eq!((c.reg_writes, c.shaders, c.draws, c.copies, c.invalidations, c.swaps), (2, 1, 1, 1, 1, 1));
     }
 }

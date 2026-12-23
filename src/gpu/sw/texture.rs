@@ -12,34 +12,13 @@ use std::path::Path;
 
 use super::shader_env::{TextureFetchConstant, TextureSampler};
 use super::shader_interp::Vec4;
-use super::ucode::FetchInstruction;
-use super::xenos::guest_endian_swap;
+pub use crate::gpu::tiling::tiled_offset_2d;
+use crate::gpu::ucode::FetchInstruction;
+use crate::gpu::xenos::guest_endian_swap;
 use crate::memory::MemoryBus;
 
 /// Texture formats sampled without a decoder, one bit per TextureFormat (reported once).
 static UNSUPPORTED_FORMATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Untile offset for 2D textures according to Xenos micro/macro tiling.
-/// Returns the element offset (in pixels for uncompressed formats, or in 4x4 blocks for compressed formats).
-/// Multiply by bytes_per_element (1 << log2_bpp) to get the byte offset.
-///
-/// Ported from Xenia Canary `src/xenia/gpu/texture_util.cc` (TiledOffset2D).
-#[inline(always)]
-pub fn tiled_offset_2d(x: u32, y: u32, width_aligned: u32, log2_bpp: u32) -> u32 {
-    let macro_val = ((x >> 5) + (y >> 5) * (width_aligned >> 5)) << (log2_bpp + 7);
-    let micro = ((x & 7) + ((y & 6) << 2)) << log2_bpp;
-    let offset = macro_val
-        + ((micro & !15) << 1)
-        + (micro & 15)
-        + ((y & 8) << (3 + log2_bpp))
-        + ((y & 1) << 4);
-    let bank = ((((y & 8) >> 2) + ((x >> 3) & 3)) & 3) << 6;
-    (((offset & !511) << 3)
-        + ((offset & 448) << 2)
-        + (offset & 63)
-        + ((y & 16) << 7)
-        + bank) >> log2_bpp
-}
 
 /// Clamps coordinate `t` into `[0..size]` according to `clamp_mode` (TextureClamp).
 /// Returns `None` if coordinate falls outside and clamp mode specifies border color.

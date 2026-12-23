@@ -10,7 +10,9 @@
 //! (vector + scalar), predicates, the address and loop registers, exports and pixel kill. Constants and fetches go
 //! through a `ShaderEnv` (the GPU register file and guest memory in the emulator, a mock in tests).
 
-use super::ucode::*;
+use std::collections::HashMap;
+
+use crate::gpu::ucode::*;
 
 pub type Vec4 = [f32; 4];
 
@@ -305,6 +307,202 @@ impl CompiledAlu {
                 (a, fix(state.r[temp][temp_component]))
             }
         }
+    }
+}
+
+/// Static microcode decoding cached once per `(ShaderType, shader_hash)`: unpacked control flow,
+/// temporary register high-water mark, ALU slot offsets, and the exact fixed float/bool constant
+/// indices this shader reads (so per-draw constant hashing checks only referenced constants).
+pub struct DecodedShader {
+    shader_type: ShaderType,
+    words: Vec<u32>,
+    cf: Vec<CfInstruction>,
+    alu_offsets: Vec<usize>,
+    temps: usize,
+    used_float_consts: Vec<u32>,
+    used_bool_consts: Vec<u32>,
+}
+
+impl DecodedShader {
+    pub fn decode(words: &[u32], shader_type: ShaderType) -> Self {
+        let cf: Vec<CfInstruction> = (0..control_flow_length(words) * 2)
+            .map(|index| {
+                let pair = index / 2;
+                unpack_cf_pair([words[pair * 3], words[pair * 3 + 1], words[pair * 3 + 2]])[index % 2]
+            })
+            .collect();
+        let base_const = if shader_type == ShaderType::Pixel { 256u32 } else { 0u32 };
+        let mut alu_offsets = Vec::new();
+        let mut used_float_consts = Vec::new();
+        let mut used_bool_consts = Vec::new();
+        let mut temps = 0usize;
+        let mut name = |index: u32, relative: bool| {
+            temps = if relative { 64 } else { temps.max((index & 63) as usize + 1) };
+        };
+
+        for c in &cf {
+            let cf_op = c.opcode();
+            if matches!(cf_op, CfOpcode::CondExec | CfOpcode::CondExecEnd) {
+                used_bool_consts.push(c.bool_address());
+            }
+            if !cf_op.is_exec() {
+                continue;
+            }
+            let mut sequence = c.exec_sequence();
+            for offset in c.exec_address()..c.exec_address() + c.exec_count() {
+                let base = offset as usize * 3;
+                if base + 3 <= words.len() {
+                    let w = [words[base], words[base + 1], words[base + 2]];
+                    if sequence & 1 == 0 {
+                        let op = AluInstruction(w);
+                        for i in 1..=3 {
+                            if op.src_is_temp(i) {
+                                name(op.src_reg(i) & 0x3F, op.src_reg(i) & 0x40 != 0);
+                            } else if !op.src_const_is_addressed(i) {
+                                used_float_consts.push(base_const + (op.src_reg(i) & 0xFF));
+                            }
+                        }
+                        let scalar_info = &SCALAR_OPCODES[op.scalar_opcode() as usize];
+                        if scalar_info.operand_count == 2 && !op.src_const_is_addressed(3) {
+                            used_float_consts.push(base_const + (op.src_reg(3) & 0xFF));
+                        }
+                        name(op.scalar_const_reg_op_src_temp_reg(), false);
+                        if !op.is_export() {
+                            name(op.vector_dest(), op.is_vector_dest_relative());
+                        }
+                        name(op.scalar_dest(), op.is_scalar_dest_relative());
+                        alu_offsets.push(offset as usize);
+                    } else {
+                        let op = FetchInstruction(w);
+                        name(op.src(), op.is_src_relative());
+                        name(op.dest(), op.is_dest_relative());
+                    }
+                }
+                sequence >>= 2;
+            }
+        }
+        alu_offsets.sort_unstable();
+        alu_offsets.dedup();
+        used_float_consts.sort_unstable();
+        used_float_consts.dedup();
+        used_bool_consts.sort_unstable();
+        used_bool_consts.dedup();
+
+        Self {
+            shader_type,
+            words: words.to_vec(),
+            cf,
+            alu_offsets,
+            temps,
+            used_float_consts,
+            used_bool_consts,
+        }
+    }
+
+    /// 64-bit FNV-1a digest of only the fixed float and bool constants referenced by this shader.
+    pub fn constant_digest(&self, env: &dyn ShaderEnv) -> u64 {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for &idx in &self.used_float_consts {
+            let v = env.float_constant(idx);
+            for comp in v {
+                for b in comp.to_bits().to_le_bytes() {
+                    h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3);
+                }
+            }
+        }
+        for &b_idx in &self.used_bool_consts {
+            let b = u8::from(env.bool_constant(b_idx));
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3);
+        }
+        h
+    }
+
+    /// Produces a `CompiledShader` bound to `env`'s current constants without re-unpacking CF.
+    pub fn compile_with_env(&self, env: &dyn ShaderEnv) -> CompiledShader {
+        let mut alu = vec![None; self.words.len() / 3];
+        for &offset in &self.alu_offsets {
+            let base = offset * 3;
+            let op = AluInstruction([self.words[base], self.words[base + 1], self.words[base + 2]]);
+            alu[offset] = Some(CompiledAlu::decode(op, self.shader_type, env));
+        }
+        CompiledShader {
+            shader_type: self.shader_type,
+            words: self.words.clone(),
+            cf: self.cf.clone(),
+            alu,
+            temps: self.temps,
+        }
+    }
+}
+
+/// A compiled software shader (and its optional 16-lane `BatchShader`) bound to a constant snapshot.
+pub struct BoundShader {
+    pub compiled: CompiledShader,
+    pub batch: Option<BatchShader>,
+}
+
+const MAX_BOUND_SHADER_ENTRIES: usize = 512;
+
+/// Two-level software shader cache:
+/// 1. `decoded` caches static CF/ALU structure per `(ShaderType, shader_hash)`.
+/// 2. `bound` caches constant-folded `(CompiledShader, Option<BatchShader>)` per `(ShaderType, shader_hash, const_digest)`.
+#[derive(Default)]
+pub struct ShaderCache {
+    decoded: HashMap<(ShaderType, u64), DecodedShader>,
+    bound: HashMap<(ShaderType, u64, u64), BoundShader>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl ShaderCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-decodes static shader structure on `IM_LOAD*` so the first draw skips CF unpacking.
+    pub fn predecode(&mut self, stage: ShaderType, hash: u64, words: &[u32]) {
+        if words.is_empty() {
+            return;
+        }
+        self.decoded
+            .entry((stage, hash))
+            .or_insert_with(|| DecodedShader::decode(words, stage));
+    }
+
+    pub fn decoded_count(&self) -> usize {
+        self.decoded.len()
+    }
+
+    pub fn bound_count(&self) -> usize {
+        self.bound.len()
+    }
+
+    /// Returns a cached `(CompiledShader, Option<BatchShader>)` matching `words` and the draw's
+    /// referenced float/bool constants, compiling on miss.
+    pub fn get_or_compile(
+        &mut self,
+        stage: ShaderType,
+        hash: u64,
+        words: &[u32],
+        env: &dyn ShaderEnv,
+    ) -> &BoundShader {
+        let decoded = self
+            .decoded
+            .entry((stage, hash))
+            .or_insert_with(|| DecodedShader::decode(words, stage));
+        let digest = decoded.constant_digest(env);
+        let key = (stage, hash, digest);
+        if self.bound.contains_key(&key) {
+            self.hits += 1;
+            return self.bound.get(&key).expect("key just checked");
+        }
+        self.misses += 1;
+        if self.bound.len() >= MAX_BOUND_SHADER_ENTRIES {
+            self.bound.clear();
+        }
+        let compiled = decoded.compile_with_env(env);
+        let batch = compiled.batch(env);
+        self.bound.entry(key).or_insert(BoundShader { compiled, batch })
     }
 }
 
@@ -1666,5 +1864,67 @@ mod tests {
         let relative = enc(Alu { vdst: 1, vdst_rel: true, vmask: 0xF, vop: 0, sop: SCALAR_RETAIN_PREV, reg: [0, 0, 0], temp: t, ..Default::default() });
         let words = shader(&[pack(exec(EXEC_END, 1, 1, 0, CLEAN), cf(0, 0, 0)), relative]);
         assert!(CompiledShader::compile(&words, ShaderType::Pixel, &batch_env).batch(&batch_env).is_none());
+    }
+
+    #[test]
+    fn shader_cache_reuses_identical_constants_and_rebinds_on_change() {
+        // Pixel shader: add oC0, r0, c0 (c256 in PS space), conditionally executed on b0.
+        let alu_add = enc(Alu {
+            vdst: 0,
+            vmask: 0xF,
+            vop: 0, // add
+            sop: SCALAR_RETAIN_PREV,
+            export: true,
+            reg: [0, 0, 0],
+            temp: [true, false, false], // r0 + c0
+            ..Default::default()
+        });
+        let cond_exec_end = exec(4, 1, 1, 0, 1 << 10); // CondExecEnd: bool_addr=0, condition=true
+        let words = shader(&[pack(cond_exec_end, cf(0, 0, 0)), alu_add]);
+        let hash = shader_hash(&words);
+
+        let mut env = Mock::new();
+        env.c[256] = [0.25, 0.5, 0.75, 1.0];
+        env.bools[0] = true;
+
+        let mut cache = ShaderCache::new();
+        // First lookup: miss
+        {
+            let bound = cache.get_or_compile(ShaderType::Pixel, hash, &words, &env);
+            let mut st = ShaderState::default();
+            st.r[0] = [0.1, 0.2, 0.3, 0.0];
+            bound.compiled.run(&mut st, &mut env).unwrap();
+            assert_eq!(st.exports.colors[0], Some([0.35, 0.7, 1.05, 1.0]));
+            assert!(bound.batch.is_some());
+        }
+        assert_eq!((cache.hits, cache.misses, cache.decoded_count()), (0, 1, 1));
+
+        // Changing an UNREFERENCED constant (c257) still hits the cache!
+        env.c[257] = [9.0, 9.0, 9.0, 9.0];
+        {
+            let _bound = cache.get_or_compile(ShaderType::Pixel, hash, &words, &env);
+        }
+        assert_eq!((cache.hits, cache.misses), (1, 1));
+
+        // Changing the referenced float constant (c256) misses and rebinds cleanly.
+        env.c[256] = [1.0, 0.0, 0.0, 0.5];
+        {
+            let bound = cache.get_or_compile(ShaderType::Pixel, hash, &words, &env);
+            let mut st = ShaderState::default();
+            st.r[0] = [0.0, 0.2, 0.3, 0.0];
+            bound.compiled.run(&mut st, &mut env).unwrap();
+            assert_eq!(st.exports.colors[0], Some([1.0, 0.2, 0.3, 0.5]));
+        }
+        assert_eq!((cache.hits, cache.misses), (1, 2));
+
+        // Flipping referenced bool constant (b0 = false) misses and skips the body.
+        env.bools[0] = false;
+        {
+            let bound = cache.get_or_compile(ShaderType::Pixel, hash, &words, &env);
+            let mut st = ShaderState::default();
+            bound.compiled.run(&mut st, &mut env).unwrap();
+            assert_eq!(st.exports.colors[0], None);
+        }
+        assert_eq!((cache.hits, cache.misses, cache.decoded_count()), (1, 3, 1));
     }
 }

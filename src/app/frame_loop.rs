@@ -360,9 +360,12 @@ pub fn run(
             );
         }
 
-        // 5. Frontbuffer to present: the one passed to the guest's last VdSwap (the guest calls VdSwap itself; the
-        // swap packets it writes are executed by the CP as XE_SWAP).
-        let frontbuffer = kernel.active_frontbuffer();
+        // 5. Frontbuffer to present: prefer the physical address executed by the CP's last XE_SWAP packet
+        // (Xenia IssueSwap), falling back to the kernel's active frontbuffer before the first swap executes.
+        let frontbuffer = xenos_gpu
+            .last_swap
+            .map(|(addr, _, _)| (addr & 0x1FFF_FFFF) as u64)
+            .unwrap_or_else(|| kernel.active_frontbuffer());
 
         // 5b. Graphics interrupts (VdSetGraphicsInterruptCallback, #0x01D5), as Xenia: every vblank advances the GPU
         // counter and calls callback(0, context) on cpu 2; each PM4 INTERRUPT queued a callback(1, context) on its cpu.

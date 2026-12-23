@@ -9,22 +9,17 @@
 //! interpolators, then run the pixel shader on the first vertex's interpolators (textures: stub sampler). Diagnostics
 //! only: the results are not drawn.
 
-use super::draw_log::DrawInitiator;
+pub use super::descriptors::{draw_indices, DrawInitiator};
 use super::pm4::{PM4_DRAW_INDX, PM4_DRAW_INDX_BIN};
+use super::registers::{
+    PA_CL_VPORT_XOFFSET, PA_CL_VPORT_XSCALE, PA_CL_VPORT_YOFFSET, PA_CL_VPORT_YSCALE,
+    PA_CL_VTE_CNTL,
+};
 use super::shader_env::GpuShaderEnv;
 use super::shader_interp::{run, ShaderState, Vec4};
-use super::shader_log::shader_hash;
 use super::texture::GpuTextureSampler;
-use super::ucode::ShaderType;
-use super::xenos::guest_endian_swap;
+use super::ucode::{shader_hash, ShaderType};
 use crate::memory::MemoryBus;
-
-const PA_CL_VTE_CNTL: u32 = 0x2206;
-const PA_CL_VPORT_XSCALE: u32 = 0x210F;
-const PA_CL_VPORT_XOFFSET: u32 = 0x2110;
-const PA_CL_VPORT_YSCALE: u32 = 0x2111;
-const PA_CL_VPORT_YOFFSET: u32 = 0x2112;
-const VGT_INDX_OFFSET: u32 = 0x2102;
 
 /// Vertices run per draw.
 const VERTICES_PER_DRAW: u32 = 4;
@@ -48,39 +43,6 @@ pub fn screen_position(bus: &MemoryBus, p: &Vec4) -> (f32, f32) {
     let x = x * if vte & 1 != 0 { f(PA_CL_VPORT_XSCALE) } else { 1.0 } + if vte & 2 != 0 { f(PA_CL_VPORT_XOFFSET) } else { 0.0 };
     let y = y * if vte & 4 != 0 { f(PA_CL_VPORT_YSCALE) } else { 1.0 } + if vte & 8 != 0 { f(PA_CL_VPORT_YOFFSET) } else { 0.0 };
     (x, y)
-}
-
-/// The draw's vertex indices (at most `limit`), VGT_INDX_OFFSET applied, or why they cannot be read.
-pub fn draw_indices(bus: &MemoryBus, opcode: u8, data: &[u32], limit: u32) -> Result<Vec<u32>, String> {
-    let dma = opcode == PM4_DRAW_INDX || opcode == PM4_DRAW_INDX_BIN;
-    let di = DrawInitiator::decode(data.get(if dma { 1 } else { 0 }).copied().unwrap_or(0));
-    let count = di.num_indices.min(limit);
-    let offset = bus.gpu_regs.get(VGT_INDX_OFFSET);
-    let raw: Vec<u32> = match di.source_select {
-        // auto index
-        2 => (0..count).collect(),
-        // DMA: VGT_DMA_BASE, VGT_DMA_SIZE (num_words in bits 0..23, swap mode in 30..31)
-        0 => {
-            let (base, size) = match (data.get(2), data.get(3)) {
-                (Some(&b), Some(&s)) if dma => (b & 0x1FFF_FFFF, s),
-                _ => return Err("DMA indices without VGT_DMA_BASE/SIZE".into()),
-            };
-            let swap = size >> 30;
-            (0..count)
-                .map(|i| {
-                    if di.index_32bit {
-                        guest_endian_swap(bus.read_u32((base & !3) as u64 + 4 * i as u64).unwrap_or(0), swap)
-                    } else {
-                        // 16-bit: k8in16 reads as the guest wrote it, kNone byte-swapped
-                        let v = bus.read_u16((base & !1) as u64 + 2 * i as u64).unwrap_or(0);
-                        (if swap == 0 { v.swap_bytes() } else { v }) as u32
-                    }
-                })
-                .collect()
-        }
-        _ => return Err("immediate indices are not handled".into()),
-    };
-    Ok(raw.into_iter().map(|i| i.wrapping_add(offset) & 0x00FF_FFFF).collect())
 }
 
 impl ShaderExec {
@@ -157,6 +119,7 @@ impl ShaderExec {
 mod tests {
     use super::*;
     use crate::gpu::pm4::PM4_DRAW_INDX_2;
+    use crate::gpu::registers::VGT_INDX_OFFSET;
 
     #[test]
     fn draw_indices_from_auto_and_dma_sources() {

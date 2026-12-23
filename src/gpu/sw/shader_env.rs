@@ -10,105 +10,11 @@
 //! file, vertex data from guest memory, and textures through a `TextureSampler` (a stub until texture decoding).
 
 use super::shader_interp::{ShaderEnv, Vec4};
-use super::ucode::FetchInstruction;
-use super::xenos::guest_endian_swap;
+pub use crate::gpu::descriptors::TextureFetchConstant;
+pub use crate::gpu::registers::{BOOL_CONSTANTS, FETCH_CONSTANTS, FLOAT_CONSTANTS, LOOP_CONSTANTS};
+use crate::gpu::ucode::FetchInstruction;
+use crate::gpu::xenos::guest_endian_swap;
 use crate::memory::MemoryBus;
-
-/// SHADER_CONSTANT_000_X: float constants, 4 registers each (vertex 0..255, pixel 256..511).
-pub const FLOAT_CONSTANTS: u32 = 0x4000;
-/// SHADER_CONSTANT_FETCH_00_0: 32 texture fetch constants of 6 dwords, or 96 vertex fetch constants of 2.
-pub const FETCH_CONSTANTS: u32 = 0x4800;
-/// SHADER_CONSTANT_BOOL_000_031: 256 boolean constants, one bit each.
-pub const BOOL_CONSTANTS: u32 = 0x4900;
-/// SHADER_CONSTANT_LOOP_00: 32 loop constants.
-pub const LOOP_CONSTANTS: u32 = 0x4908;
-
-/// xe_gpu_texture_fetch_t, the fields needed to find and describe a texture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextureFetchConstant {
-    pub words: [u32; 6],
-}
-
-impl TextureFetchConstant {
-    /// FetchConstantType (2 = texture).
-    pub fn fetch_type(&self) -> u32 {
-        self.words[0] & 3
-    }
-    pub fn pitch(&self) -> u32 {
-        (self.words[0] >> 22) & 0x1FF
-    }
-    pub fn tiled(&self) -> bool {
-        self.words[0] >> 31 != 0
-    }
-    /// xenos::TextureFormat.
-    pub fn format(&self) -> u32 {
-        self.words[1] & 0x3F
-    }
-    pub fn endianness(&self) -> u32 {
-        (self.words[1] >> 6) & 3
-    }
-    /// Physical address of the base level (base_address << 12).
-    pub fn base_address(&self) -> u32 {
-        (self.words[1] >> 12) << 12
-    }
-    /// Width and height of a 2D texture (stored minus one).
-    pub fn size_2d(&self) -> (u32, u32) {
-        ((self.words[2] & 0x1FFF) + 1, ((self.words[2] >> 13) & 0x1FFF) + 1)
-    }
-    pub fn clamp_x(&self) -> u32 {
-        (self.words[0] >> 10) & 7
-    }
-    pub fn clamp_y(&self) -> u32 {
-        (self.words[0] >> 13) & 7
-    }
-    pub fn clamp_z(&self) -> u32 {
-        (self.words[0] >> 16) & 7
-    }
-    /// dword_3: num_format (0 = fraction, 1 = integer), swizzle (3 bits per component from x), exp_adjust (signed),
-    /// mag/min/mip filters, aniso filter.
-    pub fn num_format(&self) -> u32 {
-        self.words[3] & 1
-    }
-    /// XE_GPU_TEXTURE_SWIZZLE of `component`: 0..3 = X/Y/Z/W, 4 = 0, 5 = 1.
-    pub fn swizzle(&self, component: usize) -> u32 {
-        (self.words[3] >> (1 + 3 * component)) & 7
-    }
-    pub fn exp_adjust(&self) -> i32 {
-        ((self.words[3] << 13) as i32) >> 26
-    }
-    pub fn mag_filter(&self) -> u32 {
-        (self.words[3] >> 19) & 3
-    }
-    pub fn min_filter(&self) -> u32 {
-        (self.words[3] >> 21) & 3
-    }
-    pub fn mip_filter(&self) -> u32 {
-        (self.words[3] >> 23) & 3
-    }
-    pub fn aniso_filter(&self) -> u32 {
-        (self.words[3] >> 25) & 7
-    }
-    /// dword_5: BorderColor.
-    pub fn border_color(&self) -> u32 {
-        self.words[5] & 3
-    }
-    /// TextureSign of `component` (dword_0): 0 unsigned, 1 signed, 2 unsigned biased (2c - 1), 3 gamma.
-    pub fn sign(&self, component: usize) -> u32 {
-        (self.words[0] >> (2 + 2 * component)) & 3
-    }
-    /// Row pitch in texels: the pitch field counts 32-texel units.
-    pub fn pitch_texels(&self, width: u32) -> u32 {
-        match self.pitch() {
-            0 => width.next_multiple_of(32),
-            p => p * 32,
-        }
-    }
-    /// Bytes per row of a linear texture: the pitch in texels times the texel size, rows aligned to 256 bytes
-    /// (texture_util.cc kTextureLinearRowAlignmentBytes).
-    pub fn linear_pitch_bytes(&self, width: u32, bpp: usize) -> usize {
-        (self.pitch_texels(width) as usize * bpp).next_multiple_of(256)
-    }
-}
 
 /// Texture sampling for tfetch.
 pub trait TextureSampler {

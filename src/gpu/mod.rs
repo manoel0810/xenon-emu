@@ -1,23 +1,27 @@
+pub mod backend;
+pub mod descriptors;
 pub mod display;
 pub mod draw_log;
-pub mod edram;
 pub mod font;
 pub mod pm4;
-pub mod primitive;
 pub mod register_file;
-pub mod rasterizer;
+pub mod registers;
 pub mod ring_buffer;
-pub mod shader_env;
 pub mod shader_exec;
-pub mod shader_interp;
 pub mod shader_log;
-pub mod texture;
+pub mod sw;
+pub mod tiling;
+pub mod trace;
 pub mod ucode;
 pub mod ucode_disasm;
 #[cfg(test)]
 pub(crate) mod ucode_test;
 pub mod xenos;
 
+// Backwards-compatible module re-exports for the software reference oracle moved under `gpu::sw`.
+pub use sw::{edram, primitive, rasterizer, shader_env, shader_interp, texture};
+
+pub use backend::{GpuBackend, NullBackend};
 pub use display::{
     BufferSource, ColorSwizzle, DisplayMode, GpuDisplay, UntileMode, ViewMode, DISPLAY_HEIGHT,
     DISPLAY_WIDTH,
@@ -25,6 +29,6 @@ pub use display::{
 pub use pm4::{build_type0, build_type3, Pm4Packet};
 pub use rasterizer::{blend_pixel, rasterize_rounded_card};
 pub use ring_buffer::RingBuffer;
+pub use sw::SoftwareBackend;
 pub use texture::{Texture, TextureAtlas};
 pub use xenos::{XenosGpu, XENOS_HEIGHT, XENOS_WIDTH};
-

@@ -9,7 +9,10 @@
 
 use std::collections::HashSet;
 
+use crate::gpu::descriptors::DrawInitiator;
 use crate::gpu::pm4::{Pm4Packet, PM4_DRAW_INDX, PM4_DRAW_INDX_BIN};
+use crate::gpu::registers::FETCH_CONSTANTS;
+pub use crate::gpu::ucode::shader_hash;
 use crate::memory::MemoryBus;
 
 /// Registers shown at each draw (register_table.inc).
@@ -49,33 +52,6 @@ const DRAW_REGISTERS: &[(u32, &str)] = &[
     (0x231F, "RB_COLOR_CLEAR_LO"),
 ];
 
-/// First vertex fetch constant (SHADER_CONSTANT_FETCH_00_0); 6 dwords per fetch constant.
-const FETCH_CONSTANTS: u32 = 0x4800;
-
-/// Fields of VGT_DRAW_INITIATOR (registers.h).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DrawInitiator {
-    pub prim_type: u32,
-    pub source_select: u32,
-    pub major_mode: u32,
-    pub index_32bit: bool,
-    pub not_eop: bool,
-    pub num_indices: u32,
-}
-
-impl DrawInitiator {
-    pub fn decode(v: u32) -> Self {
-        Self {
-            prim_type: v & 0x3F,
-            source_select: (v >> 6) & 3,
-            major_mode: (v >> 8) & 3,
-            index_32bit: (v >> 11) & 1 != 0,
-            not_eop: (v >> 12) & 1 != 0,
-            num_indices: v >> 16,
-        }
-    }
-}
-
 fn prim_name(p: u32) -> &'static str {
     match p {
         0x00 => "none",
@@ -103,11 +79,6 @@ fn mode_name(m: u32) -> &'static str {
         6 => "copy",
         _ => "?",
     }
-}
-
-/// 64-bit FNV-1a of a shader blob, to identify it across draws.
-pub fn shader_hash(words: &[u32]) -> u64 {
-    words.iter().flat_map(|w| w.to_be_bytes()).fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3))
 }
 
 pub struct DrawLog {

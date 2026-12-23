@@ -20,7 +20,7 @@ fn sbits(w: u32, lo: u32, n: u32) -> i32 {
     ((w << (32 - lo - n)) as i32) >> (32 - n)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShaderType {
     Vertex,
     Pixel,
@@ -617,6 +617,14 @@ impl AluInstruction {
         }
         self.vector_write_mask() & self.scalar_write_mask()
     }
+}
+
+/// 64-bit FNV-1a over big-endian shader microcode dwords (canonical shader identity).
+pub fn shader_hash(words: &[u32]) -> u64 {
+    words
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
 }
 
 /// AluInstruction::GetSwizzledComponentIndex: ALU swizzles are relative to the component index.

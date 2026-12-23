@@ -9,11 +9,12 @@
 //! kill, alpha test, depth/stencil, then the color writes.
 //! Also includes 2D overlay helpers used by the display's own drawing.
 
-use crate::gpu::edram::{depth_stencil, write_colors, Edram, RenderState, EDRAM_MODE_COLOR_DEPTH, PA_SU_SC_MODE_CNTL};
-use crate::gpu::primitive::ScreenVertex;
-use crate::gpu::shader_env::GpuShaderEnv;
-use crate::gpu::shader_interp::{BatchShader, BatchState, CompiledShader, ShaderState, Vec4, LANES};
-use crate::gpu::texture::GpuTextureSampler;
+use super::edram::{depth_stencil, write_colors, Edram, RenderState, EDRAM_MODE_COLOR_DEPTH};
+use super::primitive::ScreenVertex;
+use super::shader_env::GpuShaderEnv;
+use super::shader_interp::{BatchShader, BatchState, CompiledShader, ShaderState, Vec4, LANES};
+use super::texture::GpuTextureSampler;
+use crate::gpu::registers::PA_SU_SC_MODE_CNTL;
 use crate::memory::MemoryBus;
 use std::sync::atomic::AtomicU32;
 

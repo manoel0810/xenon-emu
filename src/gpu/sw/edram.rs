@@ -23,7 +23,16 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use crate::gpu::texture::tiled_offset_2d;
+pub use crate::gpu::registers::{
+    PA_SC_SCREEN_SCISSOR_BR, PA_SC_SCREEN_SCISSOR_TL, PA_SC_WINDOW_OFFSET,
+    PA_SC_WINDOW_SCISSOR_BR, PA_SC_WINDOW_SCISSOR_TL, PA_SU_SC_MODE_CNTL, PA_SU_VTX_CNTL,
+    RB_ALPHA_REF, RB_BLENDCONTROLS, RB_BLEND_RED, RB_COLORCONTROL, RB_COLOR_CLEAR, RB_COLOR_INFO,
+    RB_COLOR_INFOS, RB_COLOR_MASK, RB_COPY_CONTROL, RB_COPY_DEST_BASE, RB_COPY_DEST_INFO,
+    RB_COPY_DEST_PITCH, RB_DEPTHCONTROL, RB_DEPTH_CLEAR, RB_DEPTH_INFO, RB_MODECONTROL,
+    RB_STENCILREFMASK, RB_STENCILREFMASK_BF, RB_SURFACE_INFO,
+};
+use crate::gpu::registers::FETCH_CONSTANTS as FETCH_00;
+use crate::gpu::tiling::tiled_offset_2d;
 use crate::gpu::xenos::guest_endian_swap;
 use crate::memory::MemoryBus;
 
@@ -31,37 +40,6 @@ pub const EDRAM_TILE_WIDTH_SAMPLES: u32 = 80;
 pub const EDRAM_TILE_HEIGHT_SAMPLES: u32 = 16;
 pub const EDRAM_TILE_COUNT: u32 = 2048;
 const TILE_SAMPLES: usize = (EDRAM_TILE_WIDTH_SAMPLES * EDRAM_TILE_HEIGHT_SAMPLES) as usize;
-
-pub const RB_SURFACE_INFO: u32 = 0x2000;
-pub const RB_COLOR_INFO: u32 = 0x2001;
-pub const RB_DEPTH_INFO: u32 = 0x2002;
-/// RB_COLOR_INFO of render targets 0..3.
-pub const RB_COLOR_INFOS: [u32; 4] = [0x2001, 0x2003, 0x2004, 0x2005];
-pub const PA_SC_SCREEN_SCISSOR_TL: u32 = 0x200E;
-pub const PA_SC_SCREEN_SCISSOR_BR: u32 = 0x200F;
-pub const PA_SC_WINDOW_OFFSET: u32 = 0x2080;
-pub const PA_SC_WINDOW_SCISSOR_TL: u32 = 0x2081;
-pub const PA_SC_WINDOW_SCISSOR_BR: u32 = 0x2082;
-pub const RB_COLOR_MASK: u32 = 0x2104;
-pub const RB_BLEND_RED: u32 = 0x2105;
-pub const RB_STENCILREFMASK_BF: u32 = 0x210C;
-pub const RB_STENCILREFMASK: u32 = 0x210D;
-pub const RB_ALPHA_REF: u32 = 0x210E;
-pub const RB_DEPTHCONTROL: u32 = 0x2200;
-/// RB_BLENDCONTROL of render targets 0..3.
-pub const RB_BLENDCONTROLS: [u32; 4] = [0x2201, 0x2209, 0x220A, 0x220B];
-pub const RB_COLORCONTROL: u32 = 0x2202;
-pub const PA_SU_SC_MODE_CNTL: u32 = 0x2205;
-pub const RB_MODECONTROL: u32 = 0x2208;
-pub const PA_SU_VTX_CNTL: u32 = 0x2302;
-pub const RB_COPY_CONTROL: u32 = 0x2318;
-pub const RB_COPY_DEST_BASE: u32 = 0x2319;
-pub const RB_COPY_DEST_PITCH: u32 = 0x231A;
-pub const RB_COPY_DEST_INFO: u32 = 0x231B;
-pub const RB_DEPTH_CLEAR: u32 = 0x231D;
-pub const RB_COLOR_CLEAR: u32 = 0x231E;
-/// SHADER_CONSTANT_FETCH_00_0: vertex fetch constant 0 (2 dwords).
-const FETCH_00: u32 = 0x4800;
 
 /// EdramMode (RB_MODECONTROL.edram_mode).
 pub const EDRAM_MODE_COLOR_DEPTH: u32 = 4;
