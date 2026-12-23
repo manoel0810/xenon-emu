@@ -35,6 +35,10 @@ pub struct MemoryBus {
     /// take the full translation (GPU MMIO, window chunks not backed yet). Kept in step with `window_map` and
     /// `image_maps`; it only shortcuts `translate_address`, never changes its result.
     page_table: Box<[u32]>,
+    /// Monotonic write epoch per 4 KB physical RAM page (131,072 pages = 512 MB) for GPU TextureCache invalidation.
+    page_epochs: Vec<u64>,
+    /// Global monotonic RAM write counter.
+    write_epoch: u64,
     /// Guest time base shared by all threads (mftb), advanced by Cpu::step.
     pub timebase: crate::cpu::timebase::TimeBase,
 }
@@ -100,8 +104,52 @@ impl MemoryBus {
             image_maps: Vec::new(),
             image_pool_next: IMAGE_POOL_START,
             page_table: (0..1u64 << (32 - PAGE_SHIFT)).map(|p| Self::default_page(p << PAGE_SHIFT)).collect(),
+            page_epochs: vec![0u64; RAM_SIZE >> PAGE_SHIFT],
+            write_epoch: 0,
             timebase: Default::default(),
         }
+    }
+
+    /// Marks the 4 KB physical RAM page(s) touched by `[offset .. offset + len)` as dirty.
+    #[inline(always)]
+    fn mark_ram_dirty(&mut self, offset: usize, len: usize) {
+        if len == 0 || offset >= RAM_SIZE {
+            return;
+        }
+        self.write_epoch = self.write_epoch.wrapping_add(1);
+        let ep = self.write_epoch;
+        let first = offset >> PAGE_SHIFT;
+        let last = (offset + len - 1).min(RAM_SIZE - 1) >> PAGE_SHIFT;
+        self.page_epochs[first] = ep;
+        if last > first {
+            self.page_epochs[(first + 1)..=last].fill(ep);
+        }
+    }
+
+    /// Marks a physical guest RAM byte range as dirty (e.g. after a GPU resolve or DMA write).
+    pub fn mark_phys_range_dirty(&mut self, phys_base: u32, byte_len: usize) {
+        let start = (phys_base & 0x1FFF_FFFF) as usize;
+        self.mark_ram_dirty(start, byte_len);
+    }
+
+    /// Returns the maximum write epoch across all 4 KB physical pages in `[phys_base .. phys_base + byte_len)`.
+    pub fn range_epoch(&self, phys_base: u32, byte_len: usize) -> u64 {
+        if byte_len == 0 {
+            return 0;
+        }
+        let start = (phys_base & 0x1FFF_FFFF) as usize;
+        if start >= RAM_SIZE {
+            return 0;
+        }
+        let first = start >> PAGE_SHIFT;
+        let last = start.saturating_add(byte_len - 1).min(RAM_SIZE - 1) >> PAGE_SHIFT;
+        let mut max_ep = 0u64;
+        for &ep in &self.page_epochs[first..=last] {
+            if ep > max_ep {
+                max_ep = ep;
+            }
+        }
+        max_ep
     }
 
     /// Page table entry of a page at boot: plain RAM (`addr & 0x1FFFFFFF`) except the GPU MMIO window and the
@@ -203,16 +251,19 @@ impl MemoryBus {
                 b
             };
             let off = base + ((a - WINDOW_START) % WINDOW_CHUNK) as usize;
+            self.mark_ram_dirty(off, 8);
             return Ok(&mut self.ram[off..]);
         }
 
         if let Some(off) = self.image_offset(addr) {
+            self.mark_ram_dirty(off, 8);
             return Ok(&mut self.ram[off..]);
         }
 
         // Direct physical RAM access
         let ram_offset = (addr & 0x1FFF_FFFF) as usize;
         if ram_offset < RAM_SIZE {
+            self.mark_ram_dirty(ram_offset, 8);
             Ok(&mut self.ram[ram_offset..])
         } else {
             Err(format!("Physical RAM access out of bounds: 0x{:016X}", addr))
@@ -316,6 +367,7 @@ impl MemoryBus {
         self.check_watch(addr, 1, val as u64);
         if let Some(off) = self.fast_offset(addr, 1) {
             self.ram[off] = val;
+            self.mark_ram_dirty(off, 1);
             return Ok(());
         }
         let slice = self.translate_address_mut(addr)?;
@@ -338,6 +390,7 @@ impl MemoryBus {
         self.check_watch(addr, 2, val as u64);
         if let Some(off) = self.fast_offset(addr, 2) {
             BigEndian::write_u16(&mut self.ram[off..], val);
+            self.mark_ram_dirty(off, 2);
             return Ok(());
         }
         let slice = self.translate_address_mut(addr)?;
@@ -379,6 +432,7 @@ impl MemoryBus {
         self.check_watch(addr, 4, val as u64);
         if let Some(off) = self.fast_offset(addr, 4) {
             BigEndian::write_u32(&mut self.ram[off..], val);
+            self.mark_ram_dirty(off, 4);
             return Ok(());
         }
         let slice = self.translate_address_mut(addr)?;
@@ -412,6 +466,7 @@ impl MemoryBus {
         self.check_watch(addr, 8, val);
         if let Some(off) = self.fast_offset(addr, 8) {
             BigEndian::write_u64(&mut self.ram[off..], val);
+            self.mark_ram_dirty(off, 8);
             return Ok(());
         }
         let slice = self.translate_address_mut(addr)?;

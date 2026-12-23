@@ -1,11 +1,13 @@
 //! Hardware-accelerated `wgpu` GPU backend:
 //! - Fase 1: `wgpu` device/swapchain presenter, clears, `XE_SWAP`/`FETCH_00` tracking, readback.
 //! - Fase 2: Xenos microcode IR (`shader_ir`) -> WGSL translator (`wgsl`), cached `ShaderModule`s
-//!   and `RenderPipeline`s, pull-model vertex fetch, GPU-side `RECTLIST` expansion (zero CPU
-//!   shader interpretation in `WgpuBackend::issue_draw`).
+//!   and `RenderPipeline`s, pull-model vertex fetch, GPU-side `RECTLIST` expansion.
+//! - Fase 3: GPU `TextureCache` (untiling + BCn/packed formats + 4 KB dirty-page invalidation +
+//!   GPU-to-GPU RTT), D3D9 Blend/Depth/Stencil/AlphaTest/Cull PSO state, and EDRAM resolve/clear.
 
 pub mod presenter;
 pub mod shader_ir;
+pub mod texture_cache;
 pub mod wgsl;
 
 use std::borrow::Cow;
@@ -18,21 +20,44 @@ use crate::gpu::registers::{
     BOOL_CONSTANTS, FETCH_CONSTANTS, FLOAT_CONSTANTS, LOOP_CONSTANTS, PA_CL_CLIP_CNTL,
     PA_CL_VPORT_XOFFSET, PA_CL_VPORT_XSCALE, PA_CL_VPORT_YOFFSET, PA_CL_VPORT_YSCALE,
     PA_CL_VPORT_ZOFFSET, PA_CL_VPORT_ZSCALE, PA_CL_VTE_CNTL, PA_SC_WINDOW_OFFSET,
-    PA_SU_SC_MODE_CNTL, PA_SU_VTX_CNTL, RB_COLOR_CLEAR, RB_COPY_CONTROL, RB_SURFACE_INFO,
+    PA_SU_SC_MODE_CNTL, PA_SU_VTX_CNTL, RB_ALPHA_REF, RB_BLENDCONTROLS, RB_BLEND_RED,
+    RB_COLORCONTROL, RB_COLOR_CLEAR, RB_COLOR_INFO, RB_COLOR_MASK, RB_COPY_CONTROL,
+    RB_COPY_DEST_BASE, RB_DEPTHCONTROL, RB_DEPTH_CLEAR, RB_DEPTH_INFO, RB_MODECONTROL,
+    RB_STENCILREFMASK, RB_SURFACE_INFO,
 };
-use crate::gpu::sw::edram::{scissor, unpack_8888};
+use crate::gpu::sw::edram::{
+    scissor, unpack_8888, DepthControl, EDRAM_MODE_COLOR_DEPTH, EDRAM_MODE_DEPTH_ONLY,
+};
 use crate::gpu::ucode::ShaderType;
+use crate::gpu::xenos::guest_endian_swap;
 use crate::gpu::{XENOS_HEIGHT, XENOS_WIDTH};
 use crate::memory::MemoryBus;
 
 pub use presenter::WgpuPresenter;
 pub use shader_ir::XenosShaderIr;
+pub use texture_cache::{TexSlotMeta, TextureCache, MAX_BOUND_TEXTURES};
 pub use wgsl::{translate_to_wgsl, TranslatedWgsl, XenonSysConstants, MAX_WGSL_INTERPOLATORS};
 
-/// Maximum vertex-buffer dwords copied per `vfetch` slot in Phase 2 (1 MiB per slot).
+/// Maximum vertex-buffer dwords copied per `vfetch` slot (1 MiB per slot).
 const MAX_VFETCH_DWORDS_PER_SLOT: usize = 1 << 18;
 /// Sentinel hash for the fallback solid-color fragment shader when no guest PS is bound.
 const FALLBACK_PS_HASH: u64 = 0;
+/// Sentinel hash for the GPU aliased depth-only -> color EDRAM clear fragment shader.
+const ALIASED_CLEAR_PS_HASH: u64 = 1;
+
+/// Full D3D9/Xenos render-pipeline cache key (Phase 3 PSO key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PipelineKey {
+    vs_hash: u64,
+    ps_hash: u64,
+    interp_count: usize,
+    blend_control: u32,
+    color_mask: u8,
+    depth_control: u32,
+    stencil_masks: u16,
+    cull_face_bits: u8,
+    depth_only: bool,
+}
 
 /// Metadata parsed from `XE_SWAP` and `SHADER_CONSTANT_FETCH_00_0` written by `VdSwap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,10 +153,13 @@ pub struct WgpuBackend {
     height: u32,
     render_target: wgpu::Texture,
     render_target_view: wgpu::TextureView,
+    depth_target: wgpu::Texture,
+    depth_target_view: wgpu::TextureView,
     frontbuffer_tex: wgpu::Texture,
     frontbuffer_view: wgpu::TextureView,
     presenter: Option<WgpuPresenter>,
     bind_group_layout: wgpu::BindGroupLayout,
+    tex_bind_group_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     sys_buf: wgpu::Buffer,
     float_buf: wgpu::Buffer,
@@ -140,12 +168,15 @@ pub struct WgpuBackend {
     vfetch_data_cap_bytes: u64,
     draw_indices_buf: wgpu::Buffer,
     draw_indices_cap_bytes: u64,
+    tex_meta_buf: wgpu::Buffer,
     bind_group: Option<wgpu::BindGroup>,
+    texture_cache: TextureCache,
     ir_cache: HashMap<(ShaderType, u64), XenosShaderIr>,
     module_cache: HashMap<(ShaderType, u64, usize), Arc<wgpu::ShaderModule>>,
-    pipeline_cache: HashMap<(u64, u64, usize), wgpu::RenderPipeline>,
+    pipeline_cache: HashMap<PipelineKey, wgpu::RenderPipeline>,
     vertex_shader: (u64, Vec<u32>),
     pixel_shader: (u64, Vec<u32>),
+    last_color_edram: Option<(u32, u32)>, // (color_base_tiles, msaa)
     has_resolved: bool,
     pub last_swap: Option<SwapMetadata>,
     pub draws: u64,
@@ -184,6 +215,8 @@ impl WgpuBackend {
     ) -> Self {
         let (render_target, render_target_view) =
             create_color_texture(&ctx.device, "xenon_rt", width, height);
+        let (depth_target, depth_target_view) =
+            create_depth_texture(&ctx.device, "xenon_depth", width, height);
         let (frontbuffer_tex, frontbuffer_view) =
             create_color_texture(&ctx.device, "xenon_frontbuffer", width, height);
 
@@ -250,11 +283,41 @@ impl WgpuBackend {
                     ],
                 });
 
+        let mut tex_bgl_entries = Vec::with_capacity(1 + MAX_BOUND_TEXTURES);
+        tex_bgl_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        for i in 0..MAX_BOUND_TEXTURES {
+            tex_bgl_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: (i + 1) as u32,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
+        let tex_bind_group_layout =
+            ctx.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("xenon_tex_bgl"),
+                    entries: &tex_bgl_entries,
+                });
+
         let pipeline_layout = ctx
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("xenon_shader_pipeline_layout"),
-                bind_group_layouts: &[&bind_group_layout],
+                bind_group_layouts: &[&bind_group_layout, &tex_bind_group_layout],
                 push_constant_ranges: &[],
             });
 
@@ -290,6 +353,13 @@ impl WgpuBackend {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let tex_meta_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xenon_tex_meta"),
+            size: (MAX_BOUND_TEXTURES * std::mem::size_of::<TexSlotMeta>()) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let texture_cache = TextureCache::new(Arc::clone(&ctx.device), Arc::clone(&ctx.queue));
 
         Self {
             ctx,
@@ -297,10 +367,13 @@ impl WgpuBackend {
             height,
             render_target,
             render_target_view,
+            depth_target,
+            depth_target_view,
             frontbuffer_tex,
             frontbuffer_view,
             presenter,
             bind_group_layout,
+            tex_bind_group_layout,
             pipeline_layout,
             sys_buf,
             float_buf,
@@ -309,12 +382,15 @@ impl WgpuBackend {
             vfetch_data_cap_bytes,
             draw_indices_buf,
             draw_indices_cap_bytes,
+            tex_meta_buf,
             bind_group: None,
+            texture_cache,
             ir_cache: HashMap::new(),
             module_cache: HashMap::new(),
             pipeline_cache: HashMap::new(),
             vertex_shader: (0, Vec::new()),
             pixel_shader: (0, Vec::new()),
+            last_color_edram: None,
             has_resolved: false,
             last_swap: None,
             draws: 0,
@@ -363,9 +439,12 @@ impl WgpuBackend {
         self.width = w;
         self.height = h;
         let (rt, rt_view) = create_color_texture(&self.ctx.device, "xenon_rt", w, h);
+        let (dt, dt_view) = create_depth_texture(&self.ctx.device, "xenon_depth", w, h);
         let (fb, fb_view) = create_color_texture(&self.ctx.device, "xenon_frontbuffer", w, h);
         self.render_target = rt;
         self.render_target_view = rt_view;
+        self.depth_target = dt;
+        self.depth_target_view = dt_view;
         self.frontbuffer_tex = fb;
         self.frontbuffer_view = fb_view;
         self.has_resolved = false;
@@ -403,8 +482,50 @@ impl WgpuBackend {
         self.ctx.queue.submit(std::iter::once(encoder.finish()));
     }
 
-    /// Copies the GPU render target directly to the GPU frontbuffer texture (zero CPU readback).
-    fn copy_rt_to_frontbuffer(&mut self) {
+    /// Clears the GPU depth/stencil attachment (`Depth24PlusStencil8`).
+    pub fn clear_depth_stencil(&mut self, depth: f32, stencil: u32) {
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("xenon_clear_ds_encoder"),
+            });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("xenon_clear_ds_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_target_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(depth.clamp(0.0, 1.0)),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(stencil & 0xFF),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+        self.ctx.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Copies the resolved rectangle `(x0, y0, x1, y1)` from `render_target` to `frontbuffer_tex`
+    /// and registers a GPU-resident RTT copy at `dest_base` (zero CPU readback).
+    fn resolve_rt_rect(
+        &mut self,
+        bus: &MemoryBus,
+        dest_base: u32,
+        rect: (u32, u32, u32, u32),
+    ) {
+        let (x0, y0, x1, y1) = rect;
+        let copy_w = x1.min(self.width).saturating_sub(x0);
+        let copy_h = y1.min(self.height).saturating_sub(y0);
+        if copy_w == 0 || copy_h == 0 {
+            return;
+        }
         let mut encoder = self
             .ctx
             .device
@@ -415,22 +536,57 @@ impl WgpuBackend {
             wgpu::TexelCopyTextureInfo {
                 texture: &self.render_target,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyTextureInfo {
                 texture: &self.frontbuffer_tex,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
+                width: copy_w,
+                height: copy_h,
                 depth_or_array_layers: 1,
             },
         );
+
+        // If the guest resolved to a physical texture base address, keep a GPU-resident RTT copy
+        // so subsequent tfetch draws sampling `dest_base` skip CPU readback completely.
+        let rtt_tex = if dest_base != 0 {
+            let (tex, _) = create_color_texture(&self.ctx.device, "xenon_rtt", copy_w, copy_h);
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.render_target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: copy_w,
+                    height: copy_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            Some(tex)
+        } else {
+            None
+        };
+
         self.ctx.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(tex) = rtt_tex {
+            let byte_len = (copy_w.next_multiple_of(32) * copy_h.next_multiple_of(32) * 4) as usize;
+            let epoch = bus.range_epoch(dest_base, byte_len);
+            self.texture_cache
+                .register_resolved(dest_base, tex, copy_w, copy_h, epoch);
+        }
         self.has_resolved = true;
     }
 
@@ -518,6 +674,8 @@ impl WgpuBackend {
 
         let wgsl_src = if let Some(shader_ir) = ir {
             translate_to_wgsl(shader_ir, interp_count).wgsl
+        } else if hash == ALIASED_CLEAR_PS_HASH {
+            aliased_depth_clear_ps_wgsl(interp_count)
         } else {
             // Fallback fragment shader when a draw has no guest pixel shader bound.
             fallback_ps_wgsl(interp_count)
@@ -544,29 +702,48 @@ impl WgpuBackend {
 
     fn get_or_compile_pipeline(
         &mut self,
-        vs_hash: u64,
+        key: PipelineKey,
         vs_ir: &XenosShaderIr,
-        ps_hash: u64,
         ps_ir: Option<&XenosShaderIr>,
-        interp_count: usize,
     ) -> bool {
-        let key = (vs_hash, ps_hash, interp_count);
         if self.pipeline_cache.contains_key(&key) {
             return true;
         }
 
-        let Some(vs_mod) =
-            self.get_or_compile_module(ShaderType::Vertex, vs_hash, interp_count, Some(vs_ir))
-        else {
+        let Some(vs_mod) = self.get_or_compile_module(
+            ShaderType::Vertex,
+            key.vs_hash,
+            key.interp_count,
+            Some(vs_ir),
+        ) else {
             return false;
         };
-        let Some(ps_mod) =
-            self.get_or_compile_module(ShaderType::Pixel, ps_hash, interp_count, ps_ir)
-        else {
+        let Some(ps_mod) = self.get_or_compile_module(
+            ShaderType::Pixel,
+            key.ps_hash,
+            key.interp_count,
+            ps_ir,
+        ) else {
             return false;
         };
 
-        let label = format!("xenon_pso_{vs_hash:016x}_{ps_hash:016x}_i{interp_count}");
+        let (front_face, cull_mode) = map_cull_and_face(key.cull_face_bits);
+        let write_mask = if key.depth_only {
+            wgpu::ColorWrites::empty()
+        } else {
+            map_color_writes(key.color_mask)
+        };
+        let blend = if key.depth_only {
+            None
+        } else {
+            map_blend_state(key.blend_control)
+        };
+        let depth_stencil = map_depth_stencil_state(key.depth_control, key.stencil_masks);
+
+        let label = format!(
+            "xenon_pso_{:016x}_{:016x}_i{}_b{:08x}_d{:08x}",
+            key.vs_hash, key.ps_hash, key.interp_count, key.blend_control, key.depth_control
+        );
         let t0 = std::time::Instant::now();
         self.ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = self
@@ -583,18 +760,19 @@ impl WgpuBackend {
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
+                    front_face,
+                    cull_mode,
                     ..Default::default()
                 },
-                depth_stencil: None,
+                depth_stencil: Some(depth_stencil),
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &ps_mod,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        blend,
+                        write_mask,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 }),
@@ -629,10 +807,58 @@ impl GpuBackend for WgpuBackend {
 
     fn issue_draw(&mut self, bus: &mut MemoryBus, initiator: DrawInitiator, indices: &[u32]) {
         let t0 = std::time::Instant::now();
+        let r = |idx: u32| bus.gpu_regs.get(idx);
+        let rf = |idx: u32| f32::from_bits(r(idx));
+
+        let mode = r(RB_MODECONTROL) & 7;
+        if mode != EDRAM_MODE_COLOR_DEPTH && mode != EDRAM_MODE_DEPTH_ONLY {
+            return;
+        }
         if !matches!(initiator.prim_type, 0x04 | 0x05 | 0x06 | 0x08 | 0x0D) {
             return;
         }
         if self.vertex_shader.1.is_empty() || indices.is_empty() {
+            return;
+        }
+
+        let surface_info = r(RB_SURFACE_INFO);
+        let surface_pitch = surface_info & 0x3FFF;
+        let surface_msaa = (surface_info >> 16) & 3;
+        if surface_pitch == 0 {
+            return;
+        }
+
+        let color_mask_rt0 = (r(RB_COLOR_MASK) & 0xF) as u8;
+        let depth_control_raw = r(RB_DEPTHCONTROL);
+        let dc = DepthControl(depth_control_raw);
+        let color_base = r(RB_COLOR_INFO) & 0xFFF;
+        let depth_base = r(RB_DEPTH_INFO) & 0xFFF;
+
+        // Detect Xbox 360 D3D9 aliased 4x depth-only clear targeting the active color EDRAM tiles.
+        let is_aliased_color_clear = mode == EDRAM_MODE_DEPTH_ONLY
+            && dc.z_enable()
+            && dc.z_write_enable()
+            && (depth_base == color_base
+                || self.last_color_edram.is_some_and(|(cb, _)| cb == depth_base));
+
+        if mode == EDRAM_MODE_COLOR_DEPTH && color_mask_rt0 != 0 {
+            self.last_color_edram = Some((color_base, surface_msaa));
+        }
+
+        let depth_only = mode == EDRAM_MODE_DEPTH_ONLY && !is_aliased_color_clear;
+        if !is_aliased_color_clear
+            && (depth_only || color_mask_rt0 == 0)
+            && !dc.z_enable()
+            && !dc.stencil_enable()
+        {
+            return;
+        }
+
+        let su_sc = r(PA_SU_SC_MODE_CNTL);
+        let is_rect = initiator.prim_type == 0x08;
+        let cull_face_bits = if is_rect { 0u8 } else { (su_sc & 7) as u8 };
+        // Both front and back culled -> nothing visible.
+        if (cull_face_bits & 3) == 3 {
             return;
         }
 
@@ -649,7 +875,9 @@ impl GpuBackend for WgpuBackend {
             }
         };
 
-        let (ps_hash, ps_ir) = if self.pixel_shader.1.is_empty() {
+        let (ps_hash, ps_ir) = if is_aliased_color_clear {
+            (ALIASED_CLEAR_PS_HASH, None)
+        } else if depth_only || self.pixel_shader.1.is_empty() {
             (FALLBACK_PS_HASH, None)
         } else {
             let h = self.pixel_shader.0;
@@ -675,25 +903,79 @@ impl GpuBackend for WgpuBackend {
             return;
         }
 
+        // For a 4x depth-only clear aliasing a 2x/1x color surface, scale X from 4x pixel coords to color width.
+        let (eff_target_w, eff_target_h) = if is_aliased_color_clear {
+            let color_msaa = self.last_color_edram.map_or(0, |(_, m)| m);
+            let w_div = if surface_msaa >= 2 && color_msaa < 2 { 2 } else { 1 };
+            let h_div = if surface_msaa >= 1 && color_msaa == 0 { 2 } else { 1 };
+            ((self.width / w_div).max(1), (self.height / h_div).max(1))
+        } else {
+            (self.width, self.height)
+        };
+
         let (sx0, sy0, sx1, sy1) = scissor(bus);
-        let sc_x = sx0.clamp(0, self.width as i32) as u32;
-        let sc_y = sy0.clamp(0, self.height as i32) as u32;
-        let sc_w = (sx1.clamp(0, self.width as i32) as u32).saturating_sub(sc_x);
-        let sc_h = (sy1.clamp(0, self.height as i32) as u32).saturating_sub(sc_y);
+        let (sc_x, sc_y, sc_w, sc_h) = if is_aliased_color_clear {
+            let scale_x = self.width / eff_target_w;
+            let scale_y = self.height / eff_target_h;
+            let x0 = (sx0.max(0) as u32 * scale_x).min(self.width);
+            let y0 = (sy0.max(0) as u32 * scale_y).min(self.height);
+            let x1 = (sx1.max(0) as u32 * scale_x).min(self.width);
+            let y1 = (sy1.max(0) as u32 * scale_y).min(self.height);
+            (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+        } else {
+            let x0 = sx0.clamp(0, self.width as i32) as u32;
+            let y0 = sy0.clamp(0, self.height as i32) as u32;
+            let w = (sx1.clamp(0, self.width as i32) as u32).saturating_sub(x0);
+            let h = (sy1.clamp(0, self.height as i32) as u32).saturating_sub(y0);
+            (x0, y0, w, h)
+        };
         if sc_w == 0 || sc_h == 0 {
             return;
         }
 
-        if !self.get_or_compile_pipeline(vs_hash, &vs_ir, ps_hash, ps_ir.as_ref(), interp_count) {
+        let stencil_refmask = r(RB_STENCILREFMASK);
+        let stencil_ref = stencil_refmask & 0xFF;
+        let stencil_masks = ((stencil_refmask >> 8) & 0xFFFF) as u16;
+
+        let pso_key = if is_aliased_color_clear {
+            PipelineKey {
+                vs_hash,
+                ps_hash: ALIASED_CLEAR_PS_HASH,
+                interp_count,
+                blend_control: 0x0001_0001, // overwrite
+                color_mask: 0xF,
+                depth_control: 0, // do not touch host depth buffer during aliased color clear
+                stencil_masks: 0,
+                cull_face_bits: 0,
+                depth_only: false,
+            }
+        } else {
+            PipelineKey {
+                vs_hash,
+                ps_hash,
+                interp_count,
+                blend_control: r(RB_BLENDCONTROLS[0]),
+                color_mask: color_mask_rt0,
+                depth_control: depth_control_raw,
+                stencil_masks,
+                cull_face_bits,
+                depth_only,
+            }
+        };
+
+        if !self.get_or_compile_pipeline(pso_key, &vs_ir, ps_ir.as_ref()) {
             return;
         }
 
         // 1. Populate & upload XenonSysConstants (@binding(0)) and float_consts (@binding(1)).
-        let r = |idx: u32| bus.gpu_regs.get(idx);
-        let rf = |idx: u32| f32::from_bits(r(idx));
         let win_off = r(PA_SC_WINDOW_OFFSET);
         let win_x = (((win_off << 17) as i32) >> 17) as f32;
         let win_y = ((((win_off >> 16) << 17) as i32) >> 17) as f32;
+        let color_control = r(RB_COLORCONTROL);
+        let alpha_test_enable = u32::from(!is_aliased_color_clear && !depth_only && (color_control & 8) != 0);
+        let alpha_test_func = color_control & 7;
+        let alpha_ref_val = rf(RB_ALPHA_REF);
+
         let mut bool_consts = [[0u32; 4]; 2];
         for w in 0..8usize {
             bool_consts[w >> 2][w & 3] = r(BOOL_CONSTANTS + w as u32);
@@ -707,7 +989,7 @@ impl GpuBackend for WgpuBackend {
                 r(PA_CL_VTE_CNTL),
                 r(PA_CL_CLIP_CNTL),
                 r(PA_SU_VTX_CNTL),
-                r(PA_SU_SC_MODE_CNTL),
+                su_sc,
             ],
             vport_xy: [
                 rf(PA_CL_VPORT_XSCALE),
@@ -718,11 +1000,17 @@ impl GpuBackend for WgpuBackend {
             vport_z_size: [
                 rf(PA_CL_VPORT_ZSCALE),
                 rf(PA_CL_VPORT_ZOFFSET),
-                self.width as f32,
-                self.height as f32,
+                eff_target_w as f32,
+                eff_target_h as f32,
             ],
             window_offset: [win_x, win_y, 0.0, 0.0],
-            flags: [u32::from(is_rectlist), 0, 0, 0],
+            flags: [
+                u32::from(is_rectlist),
+                alpha_test_enable,
+                alpha_test_func,
+                stencil_ref,
+            ],
+            alpha_ref: [alpha_ref_val, 0.0, 0.0, 0.0],
             bool_consts,
             loop_consts,
         };
@@ -784,8 +1072,54 @@ impl GpuBackend for WgpuBackend {
             .queue
             .write_buffer(&self.draw_indices_buf, 0, idx_bytes);
 
+        // 4. Bind @group(1) textures from TextureCache (4 KB dirty-page validated).
+        let tex_slots: &[u32] = ps_ir
+            .as_ref()
+            .filter(|p| !p.used_tfetch_constants.is_empty())
+            .map(|p| p.used_tfetch_constants.as_slice())
+            .unwrap_or(&vs_ir.used_tfetch_constants);
+        let mut tex_meta = [TexSlotMeta::default(); MAX_BOUND_TEXTURES];
+        let mut tex_views: Vec<Arc<wgpu::TextureView>> = Vec::with_capacity(MAX_BOUND_TEXTURES);
+        for (local_idx, meta_slot) in tex_meta.iter_mut().enumerate() {
+            if let Some(&guest_slot) = tex_slots.get(local_idx) {
+                let base = FETCH_CONSTANTS + 6 * (guest_slot & 31);
+                let fc = TextureFetchConstant {
+                    words: std::array::from_fn(|i| r(base + i as u32)),
+                };
+                *meta_slot = TexSlotMeta::from_fetch_constant(&fc);
+                tex_views.push(self.texture_cache.get_or_upload(bus, &fc));
+            } else {
+                tex_views.push(self.texture_cache.fallback_view());
+            }
+        }
+        self.ctx
+            .queue
+            .write_buffer(&self.tex_meta_buf, 0, bytemuck::cast_slice(&tex_meta));
+        let mut tex_bg_entries = Vec::with_capacity(1 + MAX_BOUND_TEXTURES);
+        tex_bg_entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: self.tex_meta_buf.as_entire_binding(),
+        });
+        for (i, view) in tex_views.iter().enumerate() {
+            tex_bg_entries.push(wgpu::BindGroupEntry {
+                binding: (i + 1) as u32,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
+        let tex_bind_group = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("xenon_tex_bg"),
+            layout: &self.tex_bind_group_layout,
+            entries: &tex_bg_entries,
+        });
+
+        let blend_const = wgpu::Color {
+            r: rf(RB_BLEND_RED) as f64,
+            g: rf(RB_BLEND_RED + 1) as f64,
+            b: rf(RB_BLEND_RED + 2) as f64,
+            a: rf(RB_BLEND_RED + 3) as f64,
+        };
+
         self.ensure_bind_group();
-        let pso_key = (vs_hash, ps_hash, interp_count);
         let Some(pipeline) = self.pipeline_cache.get(&pso_key) else {
             return;
         };
@@ -797,11 +1131,11 @@ impl GpuBackend for WgpuBackend {
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("xenon_phase2_draw_encoder"),
+                label: Some("xenon_phase3_draw_encoder"),
             });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("xenon_phase2_draw_pass"),
+                label: Some("xenon_phase3_draw_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.render_target_view,
                     resolve_target: None,
@@ -810,13 +1144,26 @@ impl GpuBackend for WgpuBackend {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: None,
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_target_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
             pass.set_pipeline(pipeline);
             pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
+            pass.set_blend_constant(blend_const);
+            pass.set_stencil_reference(stencil_ref);
             pass.set_bind_group(0, bind_group, &[]);
+            pass.set_bind_group(1, &tex_bind_group, &[]);
             pass.draw(0..draw_vertex_count, 0..1);
         }
         self.ctx.queue.submit(std::iter::once(encoder.finish()));
@@ -828,15 +1175,28 @@ impl GpuBackend for WgpuBackend {
         let t0 = std::time::Instant::now();
         let copy_control = bus.gpu_regs.get(RB_COPY_CONTROL);
         let color_clear = copy_control & 0x100 != 0;
+        let depth_clear = copy_control & 0x200 != 0;
         let command = (copy_control >> 20) & 3;
         const COPY_COMMAND_NULL: u32 = 3;
 
+        let color_base = bus.gpu_regs.get(RB_COLOR_INFO) & 0xFFF;
+        let msaa = (bus.gpu_regs.get(RB_SURFACE_INFO) >> 16) & 3;
+        self.last_color_edram = Some((color_base, msaa));
+
+        let rect = compute_resolve_rect(bus, self.width, self.height);
         if command != COPY_COMMAND_NULL {
-            self.copy_rt_to_frontbuffer();
+            let dest_base = bus.gpu_regs.get(RB_COPY_DEST_BASE) & 0x1FFF_FFFF;
+            self.resolve_rt_rect(bus, dest_base, rect);
         }
         if color_clear {
             let rgba = unpack_8888(bus.gpu_regs.get(RB_COLOR_CLEAR));
             self.clear_color(rgba);
+        }
+        if depth_clear {
+            let dc = bus.gpu_regs.get(RB_DEPTH_CLEAR);
+            let depth = ((dc >> 8) & 0xFF_FFFF) as f32 / 16_777_215.0;
+            let stencil = dc & 0xFF;
+            self.clear_depth_stencil(depth, stencil);
         }
         self.copies += 1;
         self.copy_time_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -1059,6 +1419,271 @@ fn fallback_ps_wgsl(interp_count: usize) -> String {
     }
     s.push_str("}\n");
     s
+}
+
+fn aliased_depth_clear_ps_wgsl(interp_count: usize) -> String {
+    let mut s = String::from(
+        "struct XenonSysConstants {\n\
+            ctl: vec4<u32>,\n\
+            vport_xy: vec4<f32>,\n\
+            vport_z_size: vec4<f32>,\n\
+            window_offset: vec4<f32>,\n\
+            flags: vec4<u32>,\n\
+            alpha_ref: vec4<f32>,\n\
+            bool_consts: array<vec4<u32>, 2>,\n\
+            loop_consts: array<vec4<u32>, 8>,\n\
+        };\n\
+        @group(0) @binding(0) var<uniform> sys: XenonSysConstants;\n\
+        struct PsIn {\n\
+            @builtin(position) pos: vec4<f32>,\n",
+    );
+    for i in 0..interp_count {
+        s.push_str(&format!("    @location({i}) o{i}: vec4<f32>,\n"));
+    }
+    s.push_str(
+        "};\n\
+        @fragment\n\
+        fn fs_main(in: PsIn) -> @location(0) vec4<f32> {\n\
+            let z24 = u32(round(clamp(in.pos.z, 0.0, 1.0) * 16777215.0));\n\
+            let word = (z24 << 8u) | (sys.flags.w & 0xFFu);\n\
+            return vec4<f32>(\n\
+                f32(word & 0xFFu) / 255.0,\n\
+                f32((word >> 8u) & 0xFFu) / 255.0,\n\
+                f32((word >> 16u) & 0xFFu) / 255.0,\n\
+                f32((word >> 24u) & 0xFFu) / 255.0\n\
+            );\n\
+        }\n",
+    );
+    s
+}
+
+fn map_cull_and_face(cull_face_bits: u8) -> (wgpu::FrontFace, Option<wgpu::Face>) {
+    let front_face = if (cull_face_bits & 4) != 0 {
+        wgpu::FrontFace::Cw
+    } else {
+        wgpu::FrontFace::Ccw
+    };
+    let cull_mode = match cull_face_bits & 3 {
+        1 => Some(wgpu::Face::Front),
+        2 => Some(wgpu::Face::Back),
+        _ => None,
+    };
+    (front_face, cull_mode)
+}
+
+fn map_color_writes(mask: u8) -> wgpu::ColorWrites {
+    let mut w = wgpu::ColorWrites::empty();
+    if mask & 1 != 0 {
+        w |= wgpu::ColorWrites::RED;
+    }
+    if mask & 2 != 0 {
+        w |= wgpu::ColorWrites::GREEN;
+    }
+    if mask & 4 != 0 {
+        w |= wgpu::ColorWrites::BLUE;
+    }
+    if mask & 8 != 0 {
+        w |= wgpu::ColorWrites::ALPHA;
+    }
+    w
+}
+
+fn map_blend_factor(f: u32) -> wgpu::BlendFactor {
+    match f & 0x1F {
+        0 => wgpu::BlendFactor::Zero,
+        1 => wgpu::BlendFactor::One,
+        4 => wgpu::BlendFactor::Src,
+        5 => wgpu::BlendFactor::OneMinusSrc,
+        6 => wgpu::BlendFactor::SrcAlpha,
+        7 => wgpu::BlendFactor::OneMinusSrcAlpha,
+        8 => wgpu::BlendFactor::Dst,
+        9 => wgpu::BlendFactor::OneMinusDst,
+        10 => wgpu::BlendFactor::DstAlpha,
+        11 => wgpu::BlendFactor::OneMinusDstAlpha,
+        12 | 14 => wgpu::BlendFactor::Constant,
+        13 | 15 => wgpu::BlendFactor::OneMinusConstant,
+        16 => wgpu::BlendFactor::SrcAlphaSaturated,
+        _ => wgpu::BlendFactor::Zero,
+    }
+}
+
+fn map_blend_op(op: u32) -> wgpu::BlendOperation {
+    match op & 7 {
+        1 => wgpu::BlendOperation::Subtract,
+        2 => wgpu::BlendOperation::Min,
+        3 => wgpu::BlendOperation::Max,
+        4 => wgpu::BlendOperation::ReverseSubtract,
+        _ => wgpu::BlendOperation::Add,
+    }
+}
+
+fn map_blend_component(src: u32, op: u32, dst: u32) -> wgpu::BlendComponent {
+    let operation = map_blend_op(op);
+    if matches!(operation, wgpu::BlendOperation::Min | wgpu::BlendOperation::Max) {
+        wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation,
+        }
+    } else {
+        wgpu::BlendComponent {
+            src_factor: map_blend_factor(src),
+            dst_factor: map_blend_factor(dst),
+            operation,
+        }
+    }
+}
+
+fn map_blend_state(v: u32) -> Option<wgpu::BlendState> {
+    if v == 0x0001_0001 {
+        return Some(wgpu::BlendState::REPLACE);
+    }
+    let color = map_blend_component(v & 0x1F, (v >> 5) & 7, (v >> 8) & 0x1F);
+    let alpha = map_blend_component((v >> 16) & 0x1F, (v >> 21) & 7, (v >> 24) & 0x1F);
+    Some(wgpu::BlendState { color, alpha })
+}
+
+fn map_compare(func: u32) -> wgpu::CompareFunction {
+    match func & 7 {
+        0 => wgpu::CompareFunction::Never,
+        1 => wgpu::CompareFunction::Less,
+        2 => wgpu::CompareFunction::Equal,
+        3 => wgpu::CompareFunction::LessEqual,
+        4 => wgpu::CompareFunction::Greater,
+        5 => wgpu::CompareFunction::NotEqual,
+        6 => wgpu::CompareFunction::GreaterEqual,
+        _ => wgpu::CompareFunction::Always,
+    }
+}
+
+fn map_stencil_op(op: u32) -> wgpu::StencilOperation {
+    match op & 7 {
+        0 => wgpu::StencilOperation::Keep,
+        1 => wgpu::StencilOperation::Zero,
+        2 => wgpu::StencilOperation::Replace,
+        3 => wgpu::StencilOperation::IncrementClamp,
+        4 => wgpu::StencilOperation::DecrementClamp,
+        5 => wgpu::StencilOperation::Invert,
+        6 => wgpu::StencilOperation::IncrementWrap,
+        _ => wgpu::StencilOperation::DecrementWrap,
+    }
+}
+
+fn map_depth_stencil_state(dc_raw: u32, stencil_masks: u16) -> wgpu::DepthStencilState {
+    let dc = DepthControl(dc_raw);
+    let depth_write_enabled = dc.z_enable() && dc.z_write_enable();
+    let depth_compare = if dc.z_enable() {
+        map_compare(dc.zfunc())
+    } else {
+        wgpu::CompareFunction::Always
+    };
+    let stencil = if dc.stencil_enable() {
+        let (ff, ffail, fpass, fzfail) = dc.stencil(false);
+        let (bf, bfail, bpass, bzfail) = dc.stencil(true);
+        wgpu::StencilState {
+            front: wgpu::StencilFaceState {
+                compare: map_compare(ff),
+                fail_op: map_stencil_op(ffail),
+                depth_fail_op: map_stencil_op(fzfail),
+                pass_op: map_stencil_op(fpass),
+            },
+            back: wgpu::StencilFaceState {
+                compare: map_compare(bf),
+                fail_op: map_stencil_op(bfail),
+                depth_fail_op: map_stencil_op(bzfail),
+                pass_op: map_stencil_op(bpass),
+            },
+            read_mask: (stencil_masks & 0xFF) as u32,
+            write_mask: ((stencil_masks >> 8) & 0xFF) as u32,
+        }
+    } else {
+        wgpu::StencilState::default()
+    };
+    wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth24PlusStencil8,
+        depth_write_enabled,
+        depth_compare,
+        stencil,
+        bias: wgpu::DepthBiasState::default(),
+    }
+}
+
+/// Computes the 8-pixel-aligned resolve rectangle `(x0, y0, x1, y1)` matching `edram::Edram::resolve`
+/// (`GetResolveInfo`), clamped to `(max_w, max_h)`.
+fn compute_resolve_rect(bus: &MemoryBus, max_w: u32, max_h: u32) -> (u32, u32, u32, u32) {
+    let r = |i| bus.gpu_regs.get(i);
+    let (w0, w1) = (r(FETCH_CONSTANTS), r(FETCH_CONSTANTS + 1));
+    if (w0 & 3) != 3 || ((w1 >> 2) & 0xFF_FFFF) != 6 {
+        return (0, 0, max_w, max_h);
+    }
+    let half_pixel = if (r(PA_SU_VTX_CNTL) & 1) == 0 { 0.5 } else { 0.0 };
+    let base = ((w0 >> 2) & 0x07FF_FFFF) as u64 * 4;
+    let to_fixed = |f: f32| -> i32 {
+        if f.is_nan() || f.abs() < 1.0 / 512.0 {
+            0
+        } else {
+            (f * 256.0)
+                .round_ties_even()
+                .clamp(-(1 << 23) as f32, ((1 << 23) - 1) as f32) as i32
+        }
+    };
+    let mut fixed = [0i32; 6];
+    for (i, dst) in fixed.iter_mut().enumerate() {
+        let raw = bus.read_u32(base + 4 * i as u64).unwrap_or(0);
+        let f = f32::from_bits(guest_endian_swap(raw, w1 & 3)) + half_pixel;
+        *dst = to_fixed(f);
+    }
+    let xs = [fixed[0], fixed[2], fixed[4]];
+    let ys = [fixed[1], fixed[3], fixed[5]];
+    let mut x0 = (xs.into_iter().min().unwrap_or(0) + 127) >> 8;
+    let mut y0 = (ys.into_iter().min().unwrap_or(0) + 127) >> 8;
+    let mut x1 = (xs.into_iter().max().unwrap_or(0) + 127) >> 8;
+    let mut y1 = (ys.into_iter().max().unwrap_or(0) + 127) >> 8;
+    if (r(PA_SU_SC_MODE_CNTL) & (1 << 16)) != 0 {
+        let off = r(PA_SC_WINDOW_OFFSET);
+        let ox = ((off << 17) as i32) >> 17;
+        let oy = (((off >> 16) << 17) as i32) >> 17;
+        x0 += ox;
+        x1 += ox;
+        y0 += oy;
+        y1 += oy;
+    }
+    let (sx0, sy0, sx1, sy1) = scissor(bus);
+    x0 = x0.clamp(sx0, sx1) & !7;
+    y0 = y0.clamp(sy0, sy1) & !7;
+    let align_up = |v: i32| (v + 7) & !7;
+    let pitch = (r(RB_SURFACE_INFO) & 0x3FFF) as i32;
+    let max_pitch = if pitch > 0 { align_up(pitch) } else { max_w as i32 };
+    x1 = align_up(x1.clamp(sx0, sx1)).min(max_pitch).min(max_w as i32);
+    y1 = align_up(y1.clamp(sy0, sy1)).min(max_h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return (0, 0, max_w, max_h);
+    }
+    (x0.max(0) as u32, y0.max(0) as u32, x1 as u32, y1 as u32)
+}
+
+fn create_depth_texture(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24PlusStencil8,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
 }
 
 fn create_color_texture(
@@ -1818,5 +2443,416 @@ mod tests {
             }
         }
         assert_eq!(mismatches, 0, "SW vs WGPU loop shader had {} mismatched pixels", mismatches);
+    }
+
+    #[test]
+    fn wgpu_textured_and_alpha_blended_draw_matches_software_oracle() {
+        use crate::gpu::tiling::tiled_offset_2d;
+
+        let fb_phys = 0x0040_0000u32;
+        let vb_phys = 0x0014_0000u32;
+        let tex_phys = 0x0028_0000u32;
+
+        // VS: vfetch_full r1.xy01 (pos) + vfetch_mini r2.xy01 (uv) from vf1 (stride=4) -> oPos, o0
+        let vfetch_pos = [(1 << 12) | (1 << 25), 0x0B08 | (37 << 16), 4];
+        let vfetch_uv = [(2 << 12), 0x0B08 | (37 << 16) | (1 << 30), 2 << 8];
+        let vs_pos = alu(Alu {
+            vdst: export::VS_POSITION,
+            vmask: 0xF,
+            vop: VECTOR_MAX,
+            sop: SCALAR_RETAIN_PREV,
+            export: true,
+            reg: [1, 1, 0],
+            temp: [true; 3],
+            ..Default::default()
+        });
+        let vs_uv = alu(Alu {
+            vdst: export::VS_INTERPOLATOR_0,
+            vmask: 0xF,
+            vop: VECTOR_MAX,
+            sop: SCALAR_RETAIN_PREV,
+            export: true,
+            reg: [2, 2, 0],
+            temp: [true; 3],
+            ..Default::default()
+        });
+        let vs_words = shader(&[
+            pack(alloc(1, 0), exec(2, 1, 4, 0b00_00_01_01, 0)),
+            vfetch_pos,
+            vfetch_uv,
+            vs_pos,
+            vs_uv,
+        ]);
+
+        // PS: tfetch2D r1.xyzw, r0.xy, tf2 (slot 2 -> FETCH_CONSTANTS + 12) -> export oC0 = r1
+        // FetchOpcode::TextureFetch = 1; dest=1 (1<<12), slot=2 (2<<20), src=0, src_swz=x,y,z (0 | 1<<2 | 2<<4 = 0x24 -> <<26)
+        let tfetch_op = [1 | (1 << 12) | (2 << 20) | (0x24 << 26), 0x0688 | (3 << 12), 0];
+        let ps_exp = alu(Alu {
+            vdst: export::PS_COLOR_0,
+            vmask: 0xF,
+            vop: VECTOR_MAX,
+            sop: SCALAR_RETAIN_PREV,
+            export: true,
+            reg: [1, 1, 0],
+            temp: [true; 3],
+            ..Default::default()
+        });
+        let ps_words = shader(&[
+            pack(alloc(2, 0), exec(2, 1, 2, 0b00_01, 0)),
+            tfetch_op,
+            ps_exp,
+        ]);
+
+        let run_on = |backend: Box<dyn GpuBackend>| -> Vec<u32> {
+            let mut bus = MemoryBus::new();
+            configure_64x64_target(&mut bus, fb_phys);
+
+            // Upload 4x4 tiled k_8_8_8_8 texture (endian=2 k8in32) with translucent alpha (0.5)
+            // and 4 colored quadrants to exercise untiling, swizzle, bilinear filter & alpha blend!
+            let pitch = 32u32;
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    let c = match (x >= 2, y >= 2) {
+                        (false, false) => [1.0, 0.2, 0.1, 0.5],
+                        (true, false) => [0.1, 0.9, 0.2, 0.75],
+                        (false, true) => [0.1, 0.3, 1.0, 0.5],
+                        (true, true) => [0.9, 0.8, 0.1, 1.0],
+                    };
+                    let off = (tiled_offset_2d(x, y, pitch, 2) as u64) * 4;
+                    bus.write_u32(tex_phys as u64 + off, pack_8888(c)).unwrap();
+                }
+            }
+            // TextureFetchConstant slot 2 (FETCH_CONSTANTS + 12):
+            // type=2, clamp_x=2(ClampToEdge), clamp_y=2, tiled=1
+            // format=6 (k_8_8_8_8), endian=2, base=tex_phys
+            // size=4x4, swizzle=identity (0,1,2,3), mag_filter=1 (bilinear)
+            let tf_base = FETCH_CONSTANTS + 12;
+            bus.gpu_regs
+                .set(tf_base, 2 | (2 << 10) | (2 << 13) | (1 << 31));
+            bus.gpu_regs.set(tf_base + 1, 6 | (2 << 6) | tex_phys);
+            bus.gpu_regs.set(tf_base + 2, 3 | (3 << 13));
+            bus.gpu_regs
+                .set(tf_base + 3, (1 << 4) | (2 << 7) | (3 << 10) | (1 << 19));
+
+            // 3 RECTLIST vertices: (8,8,uv=0,0), (56,8,uv=1,0), (8,56,uv=0,1)
+            let verts = [
+                8.0f32, 8.0, 0.0, 0.0, 56.0, 8.0, 1.0, 0.0, 8.0, 56.0, 0.0, 1.0,
+            ];
+            for (i, &f) in verts.iter().enumerate() {
+                bus.write_u32(vb_phys as u64 + (i * 4) as u64, f.to_bits())
+                    .unwrap();
+            }
+            bus.gpu_regs.set(FETCH_CONSTANTS + 2, vb_phys | 3);
+            bus.gpu_regs.set(FETCH_CONSTANTS + 3, (12 << 2) | 2);
+
+            let mut gpu = XenosGpu::with_backend(backend);
+
+            // 1. Clear background to dark purple [0.2, 0.1, 0.4, 1.0]
+            bus.gpu_regs
+                .set(RB_COLOR_CLEAR, pack_8888([0.2, 0.1, 0.4, 1.0]));
+            bus.gpu_regs.set(RB_COPY_CONTROL, 0x100 | (3 << 20));
+            bus.gpu_regs.set(RB_MODECONTROL, EDRAM_MODE_COPY);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_DRAW_INDX_2,
+                    predicated: false,
+                    data: vec![0x0003_0088],
+                },
+            )
+            .unwrap();
+
+            // 2. Load shaders and enable Xbox 360 Metro Hub alpha blending (0x0701_0706)
+            let mut load_vs = vec![0, vs_words.len() as u32];
+            load_vs.extend_from_slice(&vs_words);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_IM_LOAD_IMMEDIATE,
+                    predicated: false,
+                    data: load_vs,
+                },
+            )
+            .unwrap();
+            let mut load_ps = vec![1, ps_words.len() as u32];
+            load_ps.extend_from_slice(&ps_words);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_IM_LOAD_IMMEDIATE,
+                    predicated: false,
+                    data: load_ps,
+                },
+            )
+            .unwrap();
+
+            bus.gpu_regs.set(RB_BLENDCONTROLS[0], 0x0701_0706);
+            bus.gpu_regs.set(RB_MODECONTROL, EDRAM_MODE_COLOR_DEPTH);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_DRAW_INDX_2,
+                    predicated: false,
+                    data: vec![0x0003_0088],
+                },
+            )
+            .unwrap();
+
+            // 3. Resolve & Swap
+            bus.gpu_regs.set(RB_MODECONTROL, EDRAM_MODE_COPY);
+            bus.gpu_regs.set(RB_COPY_CONTROL, 0);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_DRAW_INDX_2,
+                    predicated: false,
+                    data: vec![0x0003_0088],
+                },
+            )
+            .unwrap();
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_XE_SWAP,
+                    predicated: false,
+                    data: vec![SWAP_SIGNATURE, fb_phys, 64, 64],
+                },
+            )
+            .unwrap();
+
+            let mut out = vec![0u32; 64 * 64];
+            assert!(gpu.backend.readback_frontbuffer(&bus, &mut out, 64, 64));
+            out
+        };
+
+        let sw = run_on(Box::new(SoftwareBackend::new(true)));
+        let hw = run_on(Box::new(WgpuBackend::new_headless_sized(64, 64).unwrap()));
+
+        // Verify all 4 textured+blended quadrants are visibly distinct and match SW oracle within <= 1 LSB.
+        let q0 = 16 * 64 + 16;
+        let q1 = 16 * 64 + 48;
+        let q2 = 48 * 64 + 16;
+        let q3 = 48 * 64 + 48;
+        assert_ne!(sw[q0], sw[q1]);
+        assert_ne!(sw[q0], sw[q2]);
+        assert_ne!(sw[q2], sw[q3]);
+
+        let mut mismatches = 0usize;
+        for (a, b) in sw.iter().zip(hw.iter()) {
+            if channel_diff(*a, *b) > 2 {
+                mismatches += 1;
+            }
+        }
+        assert_eq!(
+            mismatches, 0,
+            "SW vs WGPU textured+alpha-blended draw had {} mismatched pixels",
+            mismatches
+        );
+    }
+
+    #[test]
+    fn wgpu_depth_test_and_alpha_test_match_software_oracle() {
+        let fb_phys = 0x0040_0000u32;
+        let vb_phys = 0x0015_0000u32;
+
+        // VS: vfetch_full r1.xyz1 (FMT_32_32_32_FLOAT = 57, stride=3) from vf1 -> export VS_POSITION
+        let vfetch_pos = [(1 << 12) | (1 << 25), 0x0A88 | (57 << 16), 3];
+        let vs_pos = alu(Alu {
+            vdst: export::VS_POSITION,
+            vmask: 0xF,
+            vop: VECTOR_MAX,
+            sop: SCALAR_RETAIN_PREV,
+            export: true,
+            reg: [1, 1, 0],
+            temp: [true; 3],
+            ..Default::default()
+        });
+        let vs_words = shader(&[
+            pack(alloc(1, 0), exec(2, 1, 2, 0b00_01, 0)),
+            vfetch_pos,
+            vs_pos,
+        ]);
+
+        // PS: export c256 to oC0
+        let ps_exp = alu(Alu {
+            vdst: export::PS_COLOR_0,
+            vmask: 0xF,
+            vop: VECTOR_MAX,
+            sop: SCALAR_RETAIN_PREV,
+            export: true,
+            reg: [0, 0, 0],
+            temp: [false, false, true],
+            ..Default::default()
+        });
+        let ps_words = shader(&[pack(alloc(2, 0), exec(2, 1, 1, 0, 0)), ps_exp]);
+
+        let run_on = |backend: Box<dyn GpuBackend>| -> Vec<u32> {
+            let mut bus = MemoryBus::new();
+            configure_64x64_target(&mut bus, fb_phys);
+            // Set PA_CL_CLIP_CNTL dx_clip_space_def (bit 19) so z in [0, 1] directly
+            bus.gpu_regs.set(PA_CL_CLIP_CNTL, (1 << 16) | (1 << 19));
+            bus.gpu_regs.set(RB_DEPTH_INFO, 512); // separate depth tiles from color base=0
+
+            // 9 vertices (3 RECTLIST quads) in vb_phys:
+            //   quad 0 (idx 0..3): [8..40]x[8..40], z=0.25 (near red)
+            //   quad 1 (idx 3..6): [24..56]x[24..56], z=0.75 (far blue - occluded in [24..40]!)
+            //   quad 2 (idx 6..9): [4..20]x[44..60], z=0.10 (alpha=0.25 -> rejected by alpha test > 0.5!)
+            let verts = [
+                8.0f32, 8.0, 0.25, 40.0, 8.0, 0.25, 8.0, 40.0, 0.25,
+                24.0, 24.0, 0.75, 56.0, 24.0, 0.75, 24.0, 56.0, 0.75,
+                4.0, 44.0, 0.10, 20.0, 44.0, 0.10, 4.0, 60.0, 0.10,
+            ];
+            for (i, &f) in verts.iter().enumerate() {
+                bus.write_u32(vb_phys as u64 + (i * 4) as u64, f.to_bits())
+                    .unwrap();
+            }
+            bus.gpu_regs.set(FETCH_CONSTANTS + 2, vb_phys | 3);
+            bus.gpu_regs.set(FETCH_CONSTANTS + 3, (27 << 2) | 2);
+
+            let mut gpu = XenosGpu::with_backend(backend);
+
+            // Clear color (black) + depth (1.0 = 0xFFFFFF00)
+            bus.gpu_regs
+                .set(RB_COLOR_CLEAR, pack_8888([0.05, 0.05, 0.05, 1.0]));
+            bus.gpu_regs.set(RB_DEPTH_CLEAR, 0xFFFF_FF00);
+            bus.gpu_regs
+                .set(RB_COPY_CONTROL, 0x100 | 0x200 | (3 << 20));
+            bus.gpu_regs.set(RB_MODECONTROL, EDRAM_MODE_COPY);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_DRAW_INDX_2,
+                    predicated: false,
+                    data: vec![0x0003_0088],
+                },
+            )
+            .unwrap();
+
+            let mut load_vs = vec![0, vs_words.len() as u32];
+            load_vs.extend_from_slice(&vs_words);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_IM_LOAD_IMMEDIATE,
+                    predicated: false,
+                    data: load_vs,
+                },
+            )
+            .unwrap();
+            let mut load_ps = vec![1, ps_words.len() as u32];
+            load_ps.extend_from_slice(&ps_words);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_IM_LOAD_IMMEDIATE,
+                    predicated: false,
+                    data: load_ps,
+                },
+            )
+            .unwrap();
+
+            // Enable Z test LESS (1) + Z write: z_enable(2) | z_write(4) | zfunc=1 (1<<4)
+            bus.gpu_regs.set(RB_DEPTHCONTROL, 2 | 4 | (1 << 4));
+            bus.gpu_regs.set(RB_MODECONTROL, EDRAM_MODE_COLOR_DEPTH);
+
+            let set_ps_color = |bus: &mut MemoryBus, c: [f32; 4]| {
+                for (i, &f) in c.iter().enumerate() {
+                    bus.gpu_regs
+                        .set(FLOAT_CONSTANTS + 256 * 4 + i as u32, f.to_bits());
+                }
+            };
+
+            // Quad 0: near red at z=0.25
+            set_ps_color(&mut bus, [0.9, 0.1, 0.1, 1.0]);
+            bus.gpu_regs.set(crate::gpu::registers::VGT_INDX_OFFSET, 0);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_DRAW_INDX_2,
+                    predicated: false,
+                    data: vec![0x0003_0088],
+                },
+            )
+            .unwrap();
+
+            // Quad 1: far blue at z=0.75 (must lose depth test in overlap [24..40]!)
+            set_ps_color(&mut bus, [0.1, 0.2, 0.9, 1.0]);
+            bus.gpu_regs.set(crate::gpu::registers::VGT_INDX_OFFSET, 3);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_DRAW_INDX_2,
+                    predicated: false,
+                    data: vec![0x0003_0088],
+                },
+            )
+            .unwrap();
+
+            // Quad 2: green with alpha=0.25, alpha test GREATER 0.5 -> must be discarded!
+            set_ps_color(&mut bus, [0.1, 0.9, 0.1, 0.25]);
+            bus.gpu_regs.set(RB_COLORCONTROL, 8 | 4); // alpha_test enable + GREATER
+            bus.gpu_regs.set(RB_ALPHA_REF, 0.5f32.to_bits());
+            bus.gpu_regs.set(crate::gpu::registers::VGT_INDX_OFFSET, 6);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_DRAW_INDX_2,
+                    predicated: false,
+                    data: vec![0x0003_0088],
+                },
+            )
+            .unwrap();
+
+            // Resolve & Swap
+            bus.gpu_regs.set(crate::gpu::registers::VGT_INDX_OFFSET, 0);
+            bus.gpu_regs.set(RB_MODECONTROL, EDRAM_MODE_COPY);
+            bus.gpu_regs.set(RB_COPY_CONTROL, 0);
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_DRAW_INDX_2,
+                    predicated: false,
+                    data: vec![0x0003_0088],
+                },
+            )
+            .unwrap();
+            gpu.execute_packet(
+                &mut bus,
+                &Pm4Packet::Type3 {
+                    opcode: PM4_XE_SWAP,
+                    predicated: false,
+                    data: vec![SWAP_SIGNATURE, fb_phys, 64, 64],
+                },
+            )
+            .unwrap();
+
+            let mut out = vec![0u32; 64 * 64];
+            assert!(gpu.backend.readback_frontbuffer(&bus, &mut out, 64, 64));
+            out
+        };
+
+        let sw = run_on(Box::new(SoftwareBackend::new(true)));
+        let hw = run_on(Box::new(WgpuBackend::new_headless_sized(64, 64).unwrap()));
+
+        let overlap_px = 32 * 64 + 32; // inside both quad0 (near red) and quad1 (far blue) -> must stay red!
+        let far_only_px = 48 * 64 + 48; // only quad1 -> blue!
+        let alpha_rej_px = 50 * 64 + 12; // quad2 rejected by alpha test -> background!
+        let bg_px = 2 * 64 + 2;
+        assert!(channel_diff(sw[overlap_px], 0x00E6_1A1A) <= 2);
+        assert!(channel_diff(sw[far_only_px], 0x001A_33E6) <= 2);
+        assert_eq!(sw[alpha_rej_px], sw[bg_px]);
+        assert_eq!(hw[alpha_rej_px], hw[bg_px]);
+
+        let mut mismatches = 0usize;
+        for (a, b) in sw.iter().zip(hw.iter()) {
+            if channel_diff(*a, *b) > 1 {
+                mismatches += 1;
+            }
+        }
+        assert_eq!(
+            mismatches, 0,
+            "SW vs WGPU depth+alpha test had {} mismatched pixels",
+            mismatches
+        );
     }
 }

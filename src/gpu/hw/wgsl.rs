@@ -42,8 +42,10 @@ pub struct XenonSysConstants {
     pub vport_z_size: [f32; 4],
     /// `[window_offset_x, window_offset_y, 0.0, 0.0]`
     pub window_offset: [f32; 4],
-    /// `[is_rectlist (0/1), 0, 0, 0]`
+    /// `[is_rectlist (0/1), alpha_test_enable (0/1), alpha_test_func (0..7), 0]`
     pub flags: [u32; 4],
+    /// `[alpha_test_ref, 0.0, 0.0, 0.0]`
+    pub alpha_ref: [f32; 4],
     /// 256 boolean constants packed as 8×u32 (`bool_consts[w >> 2][w & 3]`).
     pub bool_consts: [[u32; 4]; 2],
     /// 32 loop constants packed as 8×vec4<u32>.
@@ -72,12 +74,26 @@ struct XenonSysConstants {
     vport_z_size: vec4<f32>,
     window_offset: vec4<f32>,
     flags: vec4<u32>,
+    alpha_ref: vec4<f32>,
     bool_consts: array<vec4<u32>, 2>,
     loop_consts: array<vec4<u32>, 8>,
 };
 
 @group(0) @binding(0) var<uniform> sys: XenonSysConstants;
 @group(0) @binding(1) var<uniform> float_consts: array<vec4<f32>, 512>;
+
+fn xenos_alpha_pass(func: u32, a: f32, r: f32) -> bool {
+    switch (func & 7u) {
+        case 0u: { return false; }
+        case 1u: { return a < r; }
+        case 2u: { return a == r; }
+        case 3u: { return a <= r; }
+        case 4u: { return a > r; }
+        case 5u: { return a != r; }
+        case 6u: { return a >= r; }
+        default: { return true; }
+    }
+}
 
 fn bool_const(addr: u32) -> bool {
     let a = addr & 255u;
@@ -161,10 +177,132 @@ fn xenos_cube(a: vec4<f32>) -> vec4<f32> {
     }
     return vec4<f32>(-y, select(-z, z, x < 0.0), 2.0 * x, select(0.0, 1.0, x < 0.0));
 }
+"#;
 
-fn xenos_tfetch(_slot: u32, _coords: vec4<f32>) -> vec4<f32> {
-    // Phase 2 stub: Phase 3 connects this to the GPU TextureCache bind group.
-    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+const TEX_SAMPLING_HEADER: &str = r#"
+struct TexSlotMeta {
+    dims_flags: vec4<u32>,
+    params: vec4<f32>,
+};
+
+@group(1) @binding(0) var<uniform> tex_meta: array<TexSlotMeta, 8>;
+@group(1) @binding(1) var tex_0: texture_2d<f32>;
+@group(1) @binding(2) var tex_1: texture_2d<f32>;
+@group(1) @binding(3) var tex_2: texture_2d<f32>;
+@group(1) @binding(4) var tex_3: texture_2d<f32>;
+@group(1) @binding(5) var tex_4: texture_2d<f32>;
+@group(1) @binding(6) var tex_5: texture_2d<f32>;
+@group(1) @binding(7) var tex_6: texture_2d<f32>;
+@group(1) @binding(8) var tex_7: texture_2d<f32>;
+
+fn xenos_clamp_coord(t: i32, size: i32, mode: u32) -> i32 {
+    if (size <= 0) { return 0; }
+    switch (mode & 7u) {
+        case 0u: { // Wrap
+            return ((t % size) + size) % size;
+        }
+        case 1u: { // Mirror
+            let q = select((t - size + 1) / size, t / size, t >= 0);
+            let r = ((t % size) + size) % size;
+            return select(size - 1 - r, r, (abs(q) & 1) == 0);
+        }
+        case 3u, 4u, 5u: { // BorderColor / MirrorOnceBorder
+            if (t < 0 || t >= size) { return -1; }
+            return t;
+        }
+        default: { // ClampToEdge (2, 6, ...)
+            return clamp(t, 0, size - 1);
+        }
+    }
+}
+
+fn load_bound_texel(slot: u32, xy: vec2<i32>) -> vec4<f32> {
+    switch (slot) {
+        case 0u: { return textureLoad(tex_0, xy, 0); }
+        case 1u: { return textureLoad(tex_1, xy, 0); }
+        case 2u: { return textureLoad(tex_2, xy, 0); }
+        case 3u: { return textureLoad(tex_3, xy, 0); }
+        case 4u: { return textureLoad(tex_4, xy, 0); }
+        case 5u: { return textureLoad(tex_5, xy, 0); }
+        case 6u: { return textureLoad(tex_6, xy, 0); }
+        case 7u: { return textureLoad(tex_7, xy, 0); }
+        default: { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+    }
+}
+
+fn xenos_swizzle_comp(raw: vec4<f32>, swz: u32) -> f32 {
+    switch (swz & 7u) {
+        case 0u: { return raw.x; }
+        case 1u: { return raw.y; }
+        case 2u: { return raw.z; }
+        case 3u: { return raw.w; }
+        case 4u: { return 0.0; }
+        case 5u: { return 1.0; }
+        default: { return 0.0; }
+    }
+}
+
+fn xenos_sample_texel_2d(slot: u32, x_coord: i32, y_coord: i32) -> vec4<f32> {
+    let tm = tex_meta[slot];
+    let w = i32(tm.dims_flags.x);
+    let h = i32(tm.dims_flags.y);
+    let flags = tm.dims_flags.z;
+    let cx = xenos_clamp_coord(x_coord, w, flags & 7u);
+    let cy = xenos_clamp_coord(y_coord, h, (flags >> 3u) & 7u);
+    if (cx < 0 || cy < 0) {
+        let b = select(0.0, 1.0, ((flags >> 8u) & 3u) == 1u);
+        return vec4<f32>(b, b, b, b);
+    }
+    let raw = load_bound_texel(slot, vec2<i32>(cx, cy));
+    let swz = tm.dims_flags.w;
+    let swizzled = vec4<f32>(
+        xenos_swizzle_comp(raw, swz),
+        xenos_swizzle_comp(raw, swz >> 3u),
+        xenos_swizzle_comp(raw, swz >> 6u),
+        xenos_swizzle_comp(raw, swz >> 9u)
+    );
+    return swizzled * tm.params.x;
+}
+
+fn xenos_tfetch_2d(
+    slot: u32,
+    coords: vec4<f32>,
+    unnormalized: bool,
+    off_x: f32,
+    off_y: f32,
+    inst_filter: u32
+) -> vec4<f32> {
+    if (slot >= 8u) {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+    let tm = tex_meta[slot];
+    let flags = tm.dims_flags.z;
+    if (((flags >> 10u) & 1u) == 0u || tm.dims_flags.x == 0u || tm.dims_flags.y == 0u) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let wf = f32(tm.dims_flags.x);
+    let hf = f32(tm.dims_flags.y);
+    let u = select(coords.x * wf, coords.x, unnormalized) + off_x;
+    let v = select(coords.y * hf, coords.y, unnormalized) + off_y;
+    let filter_mode = select(inst_filter, (flags >> 6u) & 3u, inst_filter == 3u);
+    if (filter_mode == 0u) {
+        return xenos_sample_texel_2d(slot, i32(floor(u)), i32(floor(v)));
+    }
+    let u_prime = u - 0.5;
+    let v_prime = v - 0.5;
+    let x0 = i32(floor(u_prime));
+    let y0 = i32(floor(v_prime));
+    let fx = u_prime - f32(x0);
+    let fy = v_prime - f32(y0);
+    let t00 = xenos_sample_texel_2d(slot, x0, y0);
+    let t10 = xenos_sample_texel_2d(slot, x0 + 1, y0);
+    let t01 = xenos_sample_texel_2d(slot, x0, y0 + 1);
+    let t11 = xenos_sample_texel_2d(slot, x0 + 1, y0 + 1);
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    return t00 * w00 + t10 * w10 + t01 * w01 + t11 * w11;
 }
 "#;
 
@@ -375,7 +513,8 @@ fn xenos_epilogue_to_ndc(p: vec4<f32>) -> vec4<f32> {
 
     let ndc_x = (sx / sys.vport_z_size.z) * 2.0 - 1.0;
     let ndc_y = 1.0 - (sy / sys.vport_z_size.w) * 2.0;
-    return vec4<f32>(ndc_x, ndc_y, sz, 1.0);
+    let out_w = select(1.0, clip_pos.w, sys.flags.x == 0u && abs(clip_pos.w) > 1e-6);
+    return vec4<f32>(ndc_x * out_w, ndc_y * out_w, sz * out_w, out_w);
 }
 "#;
 
@@ -383,8 +522,11 @@ fn xenos_epilogue_to_ndc(p: vec4<f32>) -> vec4<f32> {
 /// `interp_count` (`0..=15`) defines the shared VS->PS inter-stage `@location(0..interp_count)` contract.
 pub fn translate_to_wgsl(ir: &XenosShaderIr, interp_count: usize) -> TranslatedWgsl {
     let interp_count = interp_count.min(MAX_WGSL_INTERPOLATORS);
-    let mut s = String::with_capacity(4096);
+    let mut s = String::with_capacity(6144);
     s.push_str(SHARED_HEADER);
+    if !ir.used_tfetch_constants.is_empty() {
+        s.push_str(TEX_SAMPLING_HEADER);
+    }
 
     match ir.shader_type {
         ShaderType::Vertex => emit_vertex_shader(&mut s, ir, interp_count),
@@ -476,20 +618,42 @@ fn emit_pixel_shader(s: &mut String, ir: &XenosShaderIr, interp_count: usize) {
     }
     let _ = writeln!(s, "}};\n");
 
+    if ir.exports_depth {
+        let _ = writeln!(s, "struct PsOut {{");
+        let _ = writeln!(s, "    @location(0) color: vec4<f32>,");
+        let _ = writeln!(s, "    @builtin(frag_depth) depth: f32,");
+        let _ = writeln!(s, "}};\n");
+    }
+
     let _ = writeln!(s, "@fragment");
-    let _ = writeln!(s, "fn fs_main(in: PsIn) -> @location(0) vec4<f32> {{");
+    if ir.exports_depth {
+        let _ = writeln!(s, "fn fs_main(in: PsIn) -> PsOut {{");
+    } else {
+        let _ = writeln!(s, "fn fs_main(in: PsIn) -> @location(0) vec4<f32> {{");
+    }
     emit_state_decls(s, ir, false);
     let reg_cap = ir.temps_used.max(interp_count).clamp(1, 64);
     for i in 0..interp_count.min(reg_cap) {
         let _ = writeln!(s, "    r[{i}] = in.o{i};");
     }
     let _ = writeln!(s, "    var oC0: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);");
+    if ir.exports_depth {
+        let _ = writeln!(s, "    var oDepth: vec4<f32> = vec4<f32>(in.pos.z, 0.0, 0.0, 0.0);");
+    }
     let _ = writeln!(s, "    var killed: bool = false;");
 
     emit_cf_body(s, ir, interp_count);
 
     let _ = writeln!(s, "    if (killed) {{ discard; }}");
-    let _ = writeln!(s, "    return clamp(oC0, vec4<f32>(0.0), vec4<f32>(1.0));");
+    let _ = writeln!(s, "    if (sys.flags.y != 0u && !xenos_alpha_pass(sys.flags.z, oC0.a, sys.alpha_ref.x)) {{ discard; }}");
+    if ir.exports_depth {
+        let _ = writeln!(s, "    var out: PsOut;");
+        let _ = writeln!(s, "    out.color = clamp(oC0, vec4<f32>(0.0), vec4<f32>(1.0));");
+        let _ = writeln!(s, "    out.depth = clamp(oDepth.x, 0.0, 1.0);");
+        let _ = writeln!(s, "    return out;");
+    } else {
+        let _ = writeln!(s, "    return clamp(oC0, vec4<f32>(0.0), vec4<f32>(1.0));");
+    }
     let _ = writeln!(s, "}}");
 }
 
@@ -518,7 +682,7 @@ fn emit_cf_body(s: &mut String, ir: &XenosShaderIr, interp_count: usize) {
                 ops,
             } = block
             {
-                emit_exec_block(s, ir.shader_type, *guard, ops, interp_count, "    ");
+                emit_exec_block(s, ir, *guard, ops, interp_count, "    ");
                 if *ends_shader {
                     break;
                 }
@@ -545,7 +709,7 @@ fn emit_cf_body(s: &mut String, ir: &XenosShaderIr, interp_count: usize) {
                 ends_shader,
                 ops,
             } => {
-                emit_exec_block(s, ir.shader_type, *guard, ops, interp_count, "                ");
+                emit_exec_block(s, ir, *guard, ops, interp_count, "                ");
                 if *ends_shader {
                     let _ = writeln!(s, "                done = true;");
                 }
@@ -645,12 +809,13 @@ fn cf_branch_cond(unconditional: bool, predicated: bool, bool_addr: u32, conditi
 
 fn emit_exec_block(
     s: &mut String,
-    shader_type: ShaderType,
+    ir: &XenosShaderIr,
     guard: ExecGuard,
     ops: &[IrOp],
     interp_count: usize,
     indent: &str,
 ) {
+    let shader_type = ir.shader_type;
     let (inner_indent, close) = match guard {
         ExecGuard::Always => (indent.to_string(), false),
         ExecGuard::BoolConst { addr, condition } => {
@@ -665,13 +830,13 @@ fn emit_exec_block(
 
     for op in ops {
         match op {
-            IrOp::Alu(a) => emit_alu(s, a, shader_type, interp_count, &inner_indent),
+            IrOp::Alu(a) => emit_alu(s, a, ir, interp_count, &inner_indent),
             IrOp::VertexFetch { op, full } => {
                 if shader_type == ShaderType::Vertex {
                     emit_vfetch(s, op, full, &inner_indent);
                 }
             }
-            IrOp::TextureFetch(f) => emit_tfetch(s, f, &inner_indent),
+            IrOp::TextureFetch(f) => emit_tfetch(s, f, ir, &inner_indent),
         }
     }
 
@@ -723,7 +888,7 @@ fn emit_vfetch(s: &mut String, op: &FetchInstruction, full: &FetchInstruction, i
     }
 }
 
-fn emit_tfetch(s: &mut String, op: &FetchInstruction, indent: &str) {
+fn emit_tfetch(s: &mut String, op: &FetchInstruction, ir: &XenosShaderIr, indent: &str) {
     let _ = writeln!(
         s,
         "{indent}{}",
@@ -739,11 +904,20 @@ fn emit_tfetch(s: &mut String, op: &FetchInstruction, indent: &str) {
     let c0 = ['x', 'y', 'z', 'w'][(swz & 3) as usize];
     let c1 = ['x', 'y', 'z', 'w'][((swz >> 2) & 3) as usize];
     let c2 = ['x', 'y', 'z', 'w'][((swz >> 4) & 3) as usize];
-    let slot = op.tf_fetch_constant_index();
+    let guest_slot = op.tf_fetch_constant_index();
+    let local_slot = ir
+        .used_tfetch_constants
+        .iter()
+        .position(|&c| c == guest_slot)
+        .unwrap_or(8) as u32;
+    let unnorm = op.tf_unnormalized_coordinates();
+    let off_x = op.tf_offset_x();
+    let off_y = op.tf_offset_y();
+    let mag_filter = op.tf_mag_filter();
     let _ = writeln!(s, "{ind}let tf_s = r[{src_idx}];");
     let _ = writeln!(
         s,
-        "{ind}let tf_val = xenos_tfetch({slot}u, vec4<f32>(tf_s.{c0}, tf_s.{c1}, tf_s.{c2}, 0.0));"
+        "{ind}let tf_val = xenos_tfetch_2d({local_slot}u, vec4<f32>(tf_s.{c0}, tf_s.{c1}, tf_s.{c2}, 0.0), {unnorm}, {off_x:.6}, {off_y:.6}, {mag_filter}u);"
     );
     emit_fetch_dest_write(s, op, "tf_val", &ind);
     let _ = writeln!(s, "{indent}}}");
@@ -803,10 +977,11 @@ fn alu_src_expr(a: &AluInstruction, i: u32, shader_type: ShaderType) -> String {
 fn emit_alu(
     s: &mut String,
     a: &AluInstruction,
-    shader_type: ShaderType,
+    ir: &XenosShaderIr,
     interp_count: usize,
     indent: &str,
 ) {
+    let shader_type = ir.shader_type;
     let _ = writeln!(
         s,
         "{indent}{}",
@@ -915,6 +1090,9 @@ fn emit_alu(
                 ShaderType::Vertex if dst == export::VS_POSITION => Some("e_pos".to_string()),
                 ShaderType::Vertex if (dst as usize) < interp_count => Some(format!("o{dst}")),
                 ShaderType::Pixel if dst == export::PS_COLOR_0 => Some("oC0".to_string()),
+                ShaderType::Pixel if dst == export::PS_DEPTH && ir.exports_depth => {
+                    Some("oDepth".to_string())
+                }
                 _ => None,
             };
             if let Some(tvar) = target_var {

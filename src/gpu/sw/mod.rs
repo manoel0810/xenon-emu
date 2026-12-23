@@ -42,6 +42,7 @@ pub struct SoftwareBackend {
     draw_time_ms: f64,
     copy_time_ms: f64,
     last_swap: Option<(u32, u32, u32)>,
+    last_copy_dest_info: u32,
 }
 
 impl SoftwareBackend {
@@ -61,6 +62,7 @@ impl SoftwareBackend {
             draw_time_ms: 0.0,
             copy_time_ms: 0.0,
             last_swap: None,
+            last_copy_dest_info: 0,
         }
     }
 
@@ -79,6 +81,7 @@ impl SoftwareBackend {
             draw_time_ms: 0.0,
             copy_time_ms: 0.0,
             last_swap: None,
+            last_copy_dest_info: 0,
         }
     }
 
@@ -109,6 +112,10 @@ impl GpuBackend for SoftwareBackend {
 
     fn issue_copy(&mut self, bus: &mut MemoryBus) {
         let start = std::time::Instant::now();
+        let copy_control = bus.gpu_regs.get(crate::gpu::registers::RB_COPY_CONTROL);
+        if ((copy_control >> 20) & 3) != 3 {
+            self.last_copy_dest_info = bus.gpu_regs.get(crate::gpu::registers::RB_COPY_DEST_INFO);
+        }
         self.edram.resolve(bus);
         let elapsed = start.elapsed().as_secs_f64();
         self.copies += 1;
@@ -240,7 +247,7 @@ impl GpuBackend for SoftwareBackend {
         if w == 0 || h == 0 || dst.len() < (w * h) as usize {
             return false;
         }
-        let dest_info = bus.gpu_regs.get(crate::gpu::registers::RB_COPY_DEST_INFO);
+        let dest_info = self.last_copy_dest_info;
         let endian = dest_info & 7;
         let swap_rb = dest_info & (1 << 24) != 0;
         let base = (phys & 0x1FFF_FFFF) as u64;
