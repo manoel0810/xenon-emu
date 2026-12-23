@@ -13,6 +13,7 @@ pub mod timers;
 pub mod user_module;
 pub mod video;
 pub mod xconfig;
+pub mod xma;
 pub mod vfs;
 mod util;
 mod xam;

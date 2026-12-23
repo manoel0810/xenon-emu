@@ -501,14 +501,13 @@ pub fn run(
             }
         }
 
-        // 5c. XAudio2 render driver callbacks (XAudioRegisterRenderDriverClient, #0x01F3):
-        // Opt-in via XENON_AUDIO=1 while the hardware XMA2 context decoder is not yet implemented,
-        // because XMA2 voices in dash.xex trap on 0 Hz sample rate inside IXMAEffect::Process
-        // while holding the XAudio critical section (0x9294E270).
+        // 5c. XMA2 hardware context decoder + XAudio2 render driver callbacks (enabled by default;
+        // XENON_AUDIO=0 disables).
+        kernel.xma_decoder.pump(&mut bus);
         const AUDIO_FRAME_PERIOD: std::time::Duration = std::time::Duration::from_micros(5_333);
         let audio_enabled = std::env::var("XENON_AUDIO")
             .ok()
-            .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"));
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"));
         let audio_due = if !audio_enabled {
             false
         } else if diag.headless {

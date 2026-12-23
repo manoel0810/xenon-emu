@@ -106,6 +106,8 @@ pub struct KernelDispatcher {
     pub vfs: super::vfs::VirtualFileSystem,
     /// XAudio render driver clients (callback, callback argument), by client index (Xenia AudioSystem clients_).
     pub audio_clients: [Option<(u32, u32)>; 8],
+    /// Hardware XMA2 audio context decoder (XMACreateContext / XMAReleaseContext).
+    pub xma_decoder: crate::kernel::xma::XmaDecoder,
     /// XamGetLanguageTypefacePatch locator strings in guest memory, allocated on first use (Xenia XamState
     /// language_type_face_patch_), indices 1..3.
     pub typeface_patches: [u32; 4],
@@ -163,6 +165,7 @@ impl KernelDispatcher {
             vfs_handles: HashMap::new(),
             host: crate::host::default_host(),
             audio_clients: [None; 8],
+            xma_decoder: crate::kernel::xma::XmaDecoder::new(),
             typeface_patches: [0; 4],
             locale_fallback_strings: [0; 18],
             vfs: {

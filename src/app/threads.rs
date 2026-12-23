@@ -217,6 +217,7 @@ pub fn audio_callback_thread(
     cb_cpu.regs.gpr[1] = stack;
     cb_cpu.regs.gpr[3] = argument & 0xFFFF_FFFF;
     let kpcr = setup_kpcr(bus, kpcr_slot, stack, stack - 0x20000);
+    let _ = bus.write_u8(kpcr + 0x10C, 4); // XAudio2 default hardware thread (Processor 4)
     cb_cpu.regs.gpr[13] = kpcr;
     cb_cpu.regs.lr = 0x80001000;
     GuestThread { handle: 0, wait: None, name, cpu: cb_cpu, active: true, total_steps: 0, continuous: false }

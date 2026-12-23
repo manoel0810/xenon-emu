@@ -194,16 +194,23 @@ impl KernelDispatcher {
                 if out_ptr == 0 {
                     return Some(0xC000_000D);
                 }
-                let ctx_addr = (self.valloc_bump + 63) & !63;
-                self.valloc_bump = ctx_addr + 64;
-                for off in (0..64u64).step_by(4) {
-                    let _ = bus.write_u32(ctx_addr + off, 0);
+                match self.xma_decoder.allocate_context(bus) {
+                    Some(ctx_addr) => {
+                        let _ = bus.write_u32(out_ptr, ctx_addr);
+                        0
+                    }
+                    None => {
+                        let _ = bus.write_u32(out_ptr, 0);
+                        0xC000_0017
+                    }
                 }
-                let _ = bus.write_u32(out_ptr, ctx_addr as u32);
-                0
             }
             // 0x0226: XMAReleaseContext(context_ptr) -> 0
-            0x0226 => 0,
+            0x0226 => {
+                let ctx_addr = args.first().copied().unwrap_or(0) as u32;
+                self.xma_decoder.release_context(ctx_addr);
+                0
+            }
 
             // 0x022E: XMASetInputBuffer0Valid | 0x022F: XMAIsInputBuffer0Valid | 0x0230: XMASetInputBuffer1Valid | 0x0231: XMAIsInputBuffer1Valid
             0x022E | 0x022F | 0x0230 | 0x0231 => 0,

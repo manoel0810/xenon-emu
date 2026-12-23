@@ -20,14 +20,22 @@ pub fn dump(cfg: &DiagConfig, bus: &MemoryBus, r: &Registers, hit: u64, frame: u
         // "<reg>:<hex offset>:<word count>" e.g. "31:360:40" dumps 40 words at r31+0x360
         let p: Vec<&str> = spec.split(':').collect();
         if p.len() == 3 {
-            if let (Ok(rn), Ok(off), Ok(cnt)) = (p[0].parse::<usize>(), u64::from_str_radix(p[1], 16), p[2].parse::<u64>()) {
-                let base = (r.gpr[rn] & 0xFFFF_FFFF).wrapping_add(off);
-                let mut line = format!("    [MEM r{}+0x{:X} = 0x{:08X}]", rn, off, base);
-                for i in 0..cnt {
-                    if i % 8 == 0 { line.push_str(&format!("\n      {:08X}:", base + i * 4)); }
-                    line.push_str(&format!(" {:08X}", bus.read_u32(base + i * 4).unwrap_or(0xDEADBEEF)));
+            if let (Ok(off), Ok(cnt)) = (u64::from_str_radix(p[1], 16), p[2].parse::<u64>()) {
+                let base_opt = if p[0].eq_ignore_ascii_case("pc") {
+                    Some(("pc".to_string(), (pc & 0xFFFF_FFFF).wrapping_add(off)))
+                } else {
+                    p[0].parse::<usize>()
+                        .ok()
+                        .map(|rn| (format!("r{}", rn), (r.gpr[rn] & 0xFFFF_FFFF).wrapping_add(off)))
+                };
+                if let Some((label, base)) = base_opt {
+                    let mut line = format!("    [MEM {}+0x{:X} = 0x{:08X}]", label, off, base);
+                    for i in 0..cnt {
+                        if i % 8 == 0 { line.push_str(&format!("\n      {:08X}:", base + i * 4)); }
+                        line.push_str(&format!(" {:08X}", bus.read_u32(base + i * 4).unwrap_or(0xDEADBEEF)));
+                    }
+                    println!("{}", line);
                 }
-                println!("{}", line);
             }
         }
     }

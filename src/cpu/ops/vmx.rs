@@ -374,6 +374,14 @@ impl Cpu {
                             res[i * 2..i * 2 + 2].copy_from_slice(&h.to_be_bytes());
                         }
                     }
+                    // vupkhsh128 / vupklsh128: signed halfwords -> words
+                    0x7A0 | 0x7E0 => {
+                        let base = if k7 == 0x7A0 { 0 } else { 8 };
+                        for i in 0..4 {
+                            let h = i16::from_be_bytes([b[base + i * 2], b[base + i * 2 + 1]]);
+                            set_vw(&mut res, i, (h as i32) as u32);
+                        }
+                    }
                     // vupkd3d128: D3D-type unpack, IMM >> 2 = type (see ops/d3d_pack.rs)
                     0x7F0 => {
                         let lanes = [vw(&b, 0), vw(&b, 1), vw(&b, 2), vw(&b, 3)];
@@ -463,6 +471,11 @@ impl Cpu {
                             }
                         } else {
                             match x4 {
+                                // vslo128: shift left by octets (count in VB byte 15 bits 3..6)
+                                0b1110 => {
+                                    let sh = ((b[15] >> 3) & 0xF) as usize;
+                                    for i in 0..(16 - sh) { res[i] = a[i + sh]; }
+                                }
                                 // vsro128: shift right by octets (count in VB byte 15 bits 3..6)
                                 0b1111 => {
                                     let sh = ((b[15] >> 3) & 0xF) as usize;
