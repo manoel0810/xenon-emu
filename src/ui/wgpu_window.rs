@@ -107,12 +107,15 @@ impl WgpuWindow {
             w,
             h,
         )?;
-        let backend = WgpuBackend::from_context(
+        let mut backend = WgpuBackend::from_context(
             ctx,
             DISPLAY_WIDTH as u32,
             DISPLAY_HEIGHT as u32,
             Some(presenter),
         );
+        if let Some(dir) = xenon_emu::diag::config().shader_cache_dir.as_deref() {
+            backend.enable_disk_cache(std::path::Path::new(dir));
+        }
         Ok((Self { event_loop, state }, backend))
     }
 

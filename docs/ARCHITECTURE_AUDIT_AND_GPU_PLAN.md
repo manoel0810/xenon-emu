@@ -435,6 +435,10 @@ SoftwareBackend (src/gpu/sw/ — Oráculo)      WgpuBackend (src/gpu/hw/)
 - **Critérios de conclusão:** zero stutter por recompilação em reexecuções (cache hit >99%); todos os testes diferenciais e regressão de 3.000+ frames estáveis sem traps ou validation errors do `wgpu`.
 - **Riscos e mitigações:** invalidação incorreta de cache em disco → incluir versão do compilador + hash de flags de variante na chave; race conditions em CP assíncrono → manter modo síncrono determinístico como padrão para testes e CI.
 - **Dependências de crates:** opcional `bincode`/`postcard` ou formato binário próprio para cache em disco; `ash` apenas se o gate de ROV for aprovado no futuro.
+- **Status & Gate de Decisão ROV (Concluído):**
+  - Implementado `ShaderDiskCache` (`src/gpu/hw/disk_cache.rs`, formato binário `XNSC` versionado por `TRANSLATOR_VERSION`) com pré-aquecimento de shaders e PSOs no startup (`XENON_SHADER_CACHE_DIR`), índices imediatos (`source_select == 1`) + primitive restart (`VGT_MULTI_PRIM_IB_RESET_INDX` / `PA_SU_SC_MODE_CNTL` bit 21) em SW e WGPU, `memexport` (`eA`/`eM0..4`) via storage buffer `@group(2)` com writeback para `MemoryBus` e invalidação de páginas sujas, e resolve de profundidade isolado (`copy_src_select == 4`).
+  - **Validação (3.000 frames, Metro Dash 17559 com `console_flash` e textos):** Pass 1 cold (`166,4 FPS`, `99,95%` hit) → Pass 2 warm (`173,0 FPS`, **`100,00%` cache hit**, `0` shaders/PSOs compilados em runtime, `12` disk hits, `9` PSOs pré-aquecidos, `0` traps, `0` validation errors, paridade `0,0676 LSB` vs `SoftwareBackend`).
+  - **Decisão do Gate `ash`/Vulkan ROV:** **NÃO migrar para `ash`/Vulkan neste estágio.** O backend `wgpu` (`kHost` + `TextureCache` + aliased depth-to-color clear + `memexport`) atinge paridade sub-LSB (`0,0676 LSB`) com 173 FPS, zero erros de validação e total portabilidade (Vulkan/DX12/Metal). A abstração `GpuBackend` + `XenosShaderIr` permanece desacoplada para viabilizar um backend `ash`/ROV futuramente caso algum título comercial 3D exija aliasing EDRAM bit-exato não coberto por `kHost`.
 
 ---
 

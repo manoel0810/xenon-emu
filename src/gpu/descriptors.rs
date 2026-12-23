@@ -8,9 +8,14 @@
 //! `VertexFetchConstant`, and `draw_indices`) used by both the software oracle and hardware backend.
 
 use crate::gpu::pm4::{PM4_DRAW_INDX, PM4_DRAW_INDX_BIN};
-use crate::gpu::registers::VGT_INDX_OFFSET;
+use crate::gpu::registers::{PA_SU_SC_MODE_CNTL, VGT_INDX_OFFSET, VGT_MULTI_PRIM_IB_RESET_INDX};
 use crate::gpu::xenos::guest_endian_swap;
 use crate::memory::MemoryBus;
+
+/// Sentinel index value emitted by `draw_indices` when `PA_SU_SC_MODE_CNTL.multi_prim_ib_ena`
+/// (bit 21) is set and a raw index matches `VGT_MULTI_PRIM_IB_RESET_INDX`.
+/// Valid vertex indices are always masked to 24 bits (`& 0x00FF_FFFF`), so `u32::MAX` never collides.
+pub const PRIMITIVE_RESTART_MARKER: u32 = u32::MAX;
 
 /// Fields of `VGT_DRAW_INITIATOR` (`registers.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,11 +156,22 @@ impl TextureFetchConstant {
 }
 
 /// Decodes a draw packet's vertex indices (at most `limit`) with `VGT_INDX_OFFSET` applied.
+/// Supports auto-index (`source_select == 2`), DMA index buffer (`source_select == 0`), and
+/// immediate inline indices (`source_select == 1`), plus primitive restart (`VGT_MULTI_PRIM_IB_RESET_INDX`)
+/// when `PA_SU_SC_MODE_CNTL` bit 21 (`multi_prim_ib_ena`) is enabled.
 pub fn draw_indices(bus: &MemoryBus, opcode: u8, data: &[u32], limit: u32) -> Result<Vec<u32>, String> {
     let dma = opcode == PM4_DRAW_INDX || opcode == PM4_DRAW_INDX_BIN;
     let di = DrawInitiator::decode(data.get(if dma { 1 } else { 0 }).copied().unwrap_or(0));
     let count = di.num_indices.min(limit);
     let offset = bus.gpu_regs.get(VGT_INDX_OFFSET);
+    let restart_enabled =
+        di.source_select != 2 && (bus.gpu_regs.get(PA_SU_SC_MODE_CNTL) & (1 << 21)) != 0;
+    let reset_index = if di.index_32bit {
+        bus.gpu_regs.get(VGT_MULTI_PRIM_IB_RESET_INDX)
+    } else {
+        bus.gpu_regs.get(VGT_MULTI_PRIM_IB_RESET_INDX) & 0xFFFF
+    };
+
     let raw: Vec<u32> = match di.source_select {
         // auto index
         2 => (0..count).collect(),
@@ -178,9 +194,37 @@ pub fn draw_indices(bus: &MemoryBus, opcode: u8, data: &[u32], limit: u32) -> Re
                 })
                 .collect()
         }
-        _ => return Err("immediate indices are not handled".into()),
+        // Immediate inline indices (Xenia DrawIndexImmd): follow VGT_DRAW_INITIATOR in the PM4 payload.
+        1 => {
+            let start = if dma { 2 } else { 1 };
+            let payload = data.get(start..).unwrap_or(&[]);
+            (0..count)
+                .map(|i| {
+                    if di.index_32bit {
+                        payload.get(i as usize).copied().unwrap_or(0)
+                    } else {
+                        let w = payload.get((i / 2) as usize).copied().unwrap_or(0);
+                        if i & 1 == 0 {
+                            w & 0xFFFF
+                        } else {
+                            (w >> 16) & 0xFFFF
+                        }
+                    }
+                })
+                .collect()
+        }
+        _ => return Err(format!("unsupported index source_select {}", di.source_select)),
     };
-    Ok(raw.into_iter().map(|i| i.wrapping_add(offset) & 0x00FF_FFFF).collect())
+    Ok(raw
+        .into_iter()
+        .map(|i| {
+            if restart_enabled && i == reset_index {
+                PRIMITIVE_RESTART_MARKER
+            } else {
+                i.wrapping_add(offset) & 0x00FF_FFFF
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -194,5 +238,28 @@ mod tests {
         assert_eq!(vf.base_address(), 0x1234_5678);
         assert_eq!(vf.endianness(), 2);
         assert_eq!(vf.size_dwords(), 128);
+    }
+
+    #[test]
+    fn immediate_indices_16bit_32bit_and_primitive_restart() {
+        use crate::gpu::pm4::PM4_DRAW_INDX_2;
+        let mut bus = MemoryBus::new();
+        bus.gpu_regs.set(VGT_INDX_OFFSET, 10);
+        bus.gpu_regs.set(PA_SU_SC_MODE_CNTL, 1 << 21); // multi_prim_ib_ena
+        bus.gpu_regs.set(VGT_MULTI_PRIM_IB_RESET_INDX, 0xFFFF);
+
+        // 16-bit immediate indices (source_select=1, index_32bit=0, prim=6 strip, count=7):
+        // [0, 1, 2, 0xFFFF, 3, 4, 5] packed two per dword
+        let di16 = (7u32 << 16) | (1u32 << 6) | 0x06;
+        let data16 = [di16, (1u32 << 16) | 0, (0xFFFFu32 << 16) | 2, (4u32 << 16) | 3, 5];
+        let idx16 = draw_indices(&bus, PM4_DRAW_INDX_2, &data16, 16).unwrap();
+        assert_eq!(idx16, vec![10, 11, 12, PRIMITIVE_RESTART_MARKER, 13, 14, 15]);
+
+        // 32-bit immediate indices with 0xFFFF_FFFF restart
+        bus.gpu_regs.set(VGT_MULTI_PRIM_IB_RESET_INDX, 0xFFFF_FFFF);
+        let di32 = (4u32 << 16) | (1u32 << 11) | (1u32 << 6) | 0x06;
+        let data32 = [di32, 0, 1, 0xFFFF_FFFF, 2];
+        let idx32 = draw_indices(&bus, PM4_DRAW_INDX_2, &data32, 16).unwrap();
+        assert_eq!(idx32, vec![10, 11, PRIMITIVE_RESTART_MARKER, 12]);
     }
 }

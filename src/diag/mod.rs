@@ -129,6 +129,8 @@ pub struct DiagConfig {
     pub capture_frames: Vec<u64>,
     /// XENON_GPU_METRICS: print structured GPU backend metrics at exit (auto-enabled when capture is configured).
     pub gpu_metrics: bool,
+    /// XENON_SHADER_CACHE_DIR=<dir>: persistent versioned WGSL/PSO disk cache directory for WgpuBackend.
+    pub shader_cache_dir: Option<String>,
 }
 
 /// A boolean variable: unset -> `default`; "0", "false", "off" or "no" (any case) -> false; any other value -> true.
@@ -221,6 +223,7 @@ impl DiagConfig {
                 .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
                 .unwrap_or_default(),
             gpu_metrics: flag("XENON_GPU_METRICS"),
+            shader_cache_dir: string("XENON_SHADER_CACHE_DIR").filter(|s| !s.trim().is_empty()),
         }
     }
 }

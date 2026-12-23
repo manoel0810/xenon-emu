@@ -139,38 +139,36 @@ impl GpuBackend for SoftwareBackend {
             return;
         }
 
-        // Shade unique vertex indices using the cached compiled vertex shader.
-        let vertices: Vec<Vertex> = {
+        // Shade unique vertex indices using the cached compiled vertex shader, skipping
+        // primitive-restart markers (`PRIMITIVE_RESTART_MARKER`).
+        let mut shaded: HashMap<u32, Vertex> = HashMap::new();
+        {
             let mut sampler = GpuTextureSampler::new(bus);
             let env = GpuShaderEnv { bus, sampler: &mut sampler };
             let (vs_hash, vs_words) = &self.vertex_shader;
             let vs_bound = self
                 .shader_cache
                 .get_or_compile(ShaderType::Vertex, *vs_hash, vs_words, &env);
-            let mut shaded: HashMap<u32, Vertex> = HashMap::new();
             let mut sampler = GpuTextureSampler::new(bus);
-            indices
-                .iter()
-                .map(|&index| {
-                    shaded
-                        .entry(index)
-                        .or_insert_with(|| {
-                            let mut vs = ShaderState::default();
-                            vs.r[0][0] = index as f32;
-                            let mut run_env = GpuShaderEnv { bus, sampler: &mut sampler };
-                            let _ = vs_bound.compiled.run(&mut vs, &mut run_env);
-                            Vertex {
-                                position: clip_position(
-                                    bus,
-                                    vs.exports.position.unwrap_or([0.0, 0.0, 0.0, 1.0]),
-                                ),
-                                interpolators: vs.exports.interpolators,
-                            }
-                        })
-                        .clone()
-                })
-                .collect()
-        };
+            for &index in indices {
+                if index == crate::gpu::descriptors::PRIMITIVE_RESTART_MARKER {
+                    continue;
+                }
+                shaded.entry(index).or_insert_with(|| {
+                    let mut vs = ShaderState::default();
+                    vs.r[0][0] = index as f32;
+                    let mut run_env = GpuShaderEnv { bus, sampler: &mut sampler };
+                    let _ = vs_bound.compiled.run(&mut vs, &mut run_env);
+                    Vertex {
+                        position: clip_position(
+                            bus,
+                            vs.exports.position.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                        ),
+                        interpolators: vs.exports.interpolators,
+                    }
+                });
+            }
+        }
 
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let start = std::time::Instant::now();
@@ -185,12 +183,18 @@ impl GpuBackend for SoftwareBackend {
         let compiled_ps = ps_bound.map(|b| &b.compiled);
         let batch_ps = ps_bound.and_then(|b| b.batch.as_ref());
 
-        for tri in assemble_primitives(initiator.prim_type, &vertices) {
-            let polygon: Vec<ScreenVertex> =
-                clip_triangle(bus, &tri).iter().map(|v| project(bus, v)).collect();
-            for i in 1..polygon.len().saturating_sub(1) {
-                let tri = [polygon[0].clone(), polygon[i].clone(), polygon[i + 1].clone()];
-                rasterize_triangle(&mut self.edram, &state, &tri, bus, compiled_ps, batch_ps, threads);
+        for segment in indices.split(|&i| i == crate::gpu::descriptors::PRIMITIVE_RESTART_MARKER) {
+            if segment.is_empty() {
+                continue;
+            }
+            let seg_verts: Vec<Vertex> = segment.iter().map(|i| shaded[i].clone()).collect();
+            for tri in assemble_primitives(initiator.prim_type, &seg_verts) {
+                let polygon: Vec<ScreenVertex> =
+                    clip_triangle(bus, &tri).iter().map(|v| project(bus, v)).collect();
+                for i in 1..polygon.len().saturating_sub(1) {
+                    let tri = [polygon[0].clone(), polygon[i].clone(), polygon[i + 1].clone()];
+                    rasterize_triangle(&mut self.edram, &state, &tri, bus, compiled_ps, batch_ps, threads);
+                }
             }
         }
 
@@ -279,6 +283,9 @@ impl GpuBackend for SoftwareBackend {
             compiled_pipelines: 0,
             shader_cache_hits: self.shader_cache.hits,
             shader_cache_misses: self.shader_cache.misses,
+            disk_cache_hits: 0,
+            disk_cache_writes: 0,
+            warmed_pipelines: 0,
             validation_errors: 0,
             draw_time_ms: self.draw_time_ms,
             copy_time_ms: self.copy_time_ms,

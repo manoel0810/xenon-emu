@@ -49,7 +49,10 @@ pub fn setup(is_metro: bool) -> (RingBuffer, XenosGpu, Option<WgpuWindow>) {
                 }
             }
             match WgpuBackend::new_headless() {
-                Ok(backend) => {
+                Ok(mut backend) => {
+                    if let Some(dir) = diag::config().shader_cache_dir.as_deref() {
+                        backend.enable_disk_cache(std::path::Path::new(dir));
+                    }
                     let (adapter, api) = backend.adapter_info();
                     println!("[+] GPU Backend: WgpuBackend headless ({}, {})", adapter, api);
                     (ring_buffer, XenosGpu::with_backend(Box::new(backend)), None)

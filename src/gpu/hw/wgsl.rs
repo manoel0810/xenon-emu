@@ -518,6 +518,52 @@ fn xenos_epilogue_to_ndc(p: vec4<f32>) -> vec4<f32> {
 }
 "#;
 
+const MEMEXPORT_HEADER: &str = r#"
+struct MemExportRecord {
+    ea_bits: vec4<u32>,
+    flags_info: vec4<u32>,
+    em0: vec4<u32>,
+    em1: vec4<u32>,
+    em2: vec4<u32>,
+    em3: vec4<u32>,
+    em4: vec4<u32>,
+};
+struct MemExportBuffer {
+    count: atomic<u32>,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    records: array<MemExportRecord>,
+};
+@group(2) @binding(0) var<storage, read_write> memexport_buf: MemExportBuffer;
+
+fn xenos_flush_memexport(
+    ea: vec4<f32>,
+    em0: vec4<f32>,
+    em1: vec4<f32>,
+    em2: vec4<f32>,
+    em3: vec4<f32>,
+    em4: vec4<f32>,
+    written_mask: u32,
+) {
+    if (written_mask == 0u) {
+        return;
+    }
+    let idx = atomicAdd(&memexport_buf.count, 1u);
+    if (idx < arrayLength(&memexport_buf.records)) {
+        memexport_buf.records[idx] = MemExportRecord(
+            bitcast<vec4<u32>>(ea),
+            vec4<u32>(written_mask, 0u, 0u, 0u),
+            bitcast<vec4<u32>>(em0),
+            bitcast<vec4<u32>>(em1),
+            bitcast<vec4<u32>>(em2),
+            bitcast<vec4<u32>>(em3),
+            bitcast<vec4<u32>>(em4),
+        );
+    }
+}
+"#;
+
 /// Translates an analyzed `XenosShaderIr` into WGSL source code.
 /// `interp_count` (`0..=15`) defines the shared VS->PS inter-stage `@location(0..interp_count)` contract.
 pub fn translate_to_wgsl(ir: &XenosShaderIr, interp_count: usize) -> TranslatedWgsl {
@@ -526,6 +572,9 @@ pub fn translate_to_wgsl(ir: &XenosShaderIr, interp_count: usize) -> TranslatedW
     s.push_str(SHARED_HEADER);
     if !ir.used_tfetch_constants.is_empty() {
         s.push_str(TEX_SAMPLING_HEADER);
+    }
+    if ir.uses_memexport {
+        s.push_str(MEMEXPORT_HEADER);
     }
 
     match ir.shader_type {
@@ -559,6 +608,10 @@ fn emit_vertex_shader(s: &mut String, ir: &XenosShaderIr, interp_count: usize) {
     }
 
     emit_cf_body(s, ir, interp_count);
+
+    if ir.uses_memexport {
+        let _ = writeln!(s, "    xenos_flush_memexport(eA, eM0, eM1, eM2, eM3, eM4, eM_written);");
+    }
 
     let _ = writeln!(s, "    var out: VsOut;");
     let _ = writeln!(s, "    out.pos = xenos_epilogue_to_ndc(e_pos);");
@@ -644,6 +697,10 @@ fn emit_pixel_shader(s: &mut String, ir: &XenosShaderIr, interp_count: usize) {
 
     emit_cf_body(s, ir, interp_count);
 
+    if ir.uses_memexport {
+        let _ = writeln!(s, "    if (!killed) {{ xenos_flush_memexport(eA, eM0, eM1, eM2, eM3, eM4, eM_written); }}");
+    }
+
     let _ = writeln!(s, "    if (killed) {{ discard; }}");
     let _ = writeln!(s, "    if (sys.flags.y != 0u && !xenos_alpha_pass(sys.flags.z, oC0.a, sys.alpha_ref.x)) {{ discard; }}");
     if ir.exports_depth {
@@ -663,6 +720,15 @@ fn emit_state_decls(s: &mut String, ir: &XenosShaderIr, _is_vs: bool) {
     let _ = writeln!(s, "    var a0: i32 = 0;");
     let _ = writeln!(s, "    var al: i32 = 0;");
     let _ = writeln!(s, "    var p0: bool = false;");
+    if ir.uses_memexport {
+        let _ = writeln!(s, "    var eA: vec4<f32> = vec4<f32>(0.0);");
+        let _ = writeln!(s, "    var eM0: vec4<f32> = vec4<f32>(0.0);");
+        let _ = writeln!(s, "    var eM1: vec4<f32> = vec4<f32>(0.0);");
+        let _ = writeln!(s, "    var eM2: vec4<f32> = vec4<f32>(0.0);");
+        let _ = writeln!(s, "    var eM3: vec4<f32> = vec4<f32>(0.0);");
+        let _ = writeln!(s, "    var eM4: vec4<f32> = vec4<f32>(0.0);");
+        let _ = writeln!(s, "    var eM_written: u32 = 0u;");
+    }
     if ir.has_non_linear_cf {
         let _ = writeln!(s, "    var loop_count_stack: array<u32, 8>;");
         let _ = writeln!(s, "    var loop_al_stack: array<i32, 8>;");
@@ -1093,9 +1159,26 @@ fn emit_alu(
                 ShaderType::Pixel if dst == export::PS_DEPTH && ir.exports_depth => {
                     Some("oDepth".to_string())
                 }
+                _ if ir.uses_memexport && dst == export::EXPORT_ADDRESS => Some("eA".to_string()),
+                _ if ir.uses_memexport
+                    && (export::EXPORT_DATA_0..=export::EXPORT_DATA_4).contains(&dst) =>
+                {
+                    Some(format!("eM{}", dst - export::EXPORT_DATA_0))
+                }
                 _ => None,
             };
             if let Some(tvar) = target_var {
+                if ir.uses_memexport && dst == export::EXPORT_ADDRESS {
+                    let _ = writeln!(
+                        s,
+                        "{ind}if (eM_written != 0u) {{ xenos_flush_memexport(eA, eM0, eM1, eM2, eM3, eM4, eM_written); eM_written = 0u; }}"
+                    );
+                } else if ir.uses_memexport
+                    && (export::EXPORT_DATA_0..=export::EXPORT_DATA_4).contains(&dst)
+                {
+                    let m_idx = dst - export::EXPORT_DATA_0;
+                    let _ = writeln!(s, "{ind}eM_written = eM_written | {}u;", 1u32 << m_idx);
+                }
                 let comps = ['x', 'y', 'z', 'w'];
                 for (c, &ch) in comps.iter().enumerate() {
                     let bit = 1u32 << c;

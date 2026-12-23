@@ -136,7 +136,8 @@ mod tests {
         // 32-bit, k8in32
         bus.write_u32(0x0030_0000, 0x0001_0000).unwrap();
         assert_eq!(draw_indices(&bus, PM4_DRAW_INDX, &[0, (1 << 16) | (1 << 11), 0x0030_0000, 2 << 30], 4).unwrap(), [0x0001_000A]);
-        assert!(draw_indices(&bus, PM4_DRAW_INDX_2, &[(1 << 16) | (1 << 6)], 4).is_err(), "immediate");
+        // Immediate 16-bit index (source_select = 1): [initiator, packed_idx]
+        assert_eq!(draw_indices(&bus, PM4_DRAW_INDX_2, &[(1 << 16) | (1 << 6), 5], 4).unwrap(), [15]);
     }
 
     #[test]

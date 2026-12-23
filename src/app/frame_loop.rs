@@ -583,9 +583,16 @@ pub fn run(
             "  Backend Ops        : draws={}, copies={}, swaps={}",
             m.draws, m.copies, m.swaps
         );
+        let total_lookups = m.shader_cache_hits + m.shader_cache_misses;
+        let hit_pct = if total_lookups > 0 {
+            (m.shader_cache_hits as f64 / total_lookups as f64) * 100.0
+        } else {
+            100.0
+        };
         println!(
-            "  Shaders / Cache    : compiled_shaders={}, compiled_pipelines={}, hits={}, misses={}, validation_errors={}",
-            m.compiled_shaders, m.compiled_pipelines, m.shader_cache_hits, m.shader_cache_misses, m.validation_errors
+            "  Shaders / Cache    : compiled_shaders={}, compiled_pipelines={}, hits={}, misses={} ({:.2}%), disk_hits={}, warmed_psos={}, validation_errors={}",
+            m.compiled_shaders, m.compiled_pipelines, m.shader_cache_hits, m.shader_cache_misses,
+            hit_pct, m.disk_cache_hits, m.warmed_pipelines, m.validation_errors
         );
         println!(
             "  Backend Timings    : draw={:.2}ms, copy={:.2}ms, swap={:.2}ms, shader_compile={:.2}ms",
