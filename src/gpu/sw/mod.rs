@@ -206,14 +206,23 @@ impl GpuBackend for SoftwareBackend {
         if dst.len() < (w * h) as usize {
             return false;
         }
+        let dest_info = bus.gpu_regs.get(crate::gpu::registers::RB_COPY_DEST_INFO);
+        let endian = dest_info & 7;
+        let swap_rb = dest_info & (1 << 24) != 0;
         let base = (phys & 0x1FFF_FFFF) as u64;
         let pitch_aligned = sw_w.next_multiple_of(32);
         for y in 0..h {
             for x in 0..w {
                 let tiled = tiled_offset_2d(x, y, pitch_aligned, 2) as u64;
                 let raw = bus.read_u32(base + tiled * 4).unwrap_or(0);
-                // Xenos frontbuffer k_8_8_8_8 (big-endian ARGB -> host 0x00RRGGBB).
-                dst[(y * w + x) as usize] = raw & 0x00FF_FFFF;
+                let packed = crate::gpu::xenos::guest_endian_swap(raw, endian);
+                // `pack_8888` stores R in bits 0..7, G in 8..15, B in 16..23; `swap_rb` swaps R and B.
+                let (r, g, b) = if swap_rb {
+                    ((packed >> 16) & 0xFF, (packed >> 8) & 0xFF, packed & 0xFF)
+                } else {
+                    (packed & 0xFF, (packed >> 8) & 0xFF, (packed >> 16) & 0xFF)
+                };
+                dst[(y * w + x) as usize] = (r << 16) | (g << 8) | b;
             }
         }
         true

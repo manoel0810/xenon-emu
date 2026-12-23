@@ -8,9 +8,19 @@ pub mod profile;
 pub mod trace;
 pub mod watchdog;
 
+/// Active GPU execution backend selected by `XENON_GPU=sw|wgpu` (default: `Software`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GpuBackendKind {
+    #[default]
+    Software,
+    Wgpu,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DiagConfig {
     // ---- Run control / presentation ----
+    /// XENON_GPU=wgpu|sw: select hardware `wgpu` backend vs software reference oracle (default: sw).
+    pub gpu_backend: GpuBackendKind,
     /// XENON_HEADLESS: no OS window (output via BMP / XENON_MAX_FRAMES).
     pub headless: bool,
     /// XENON_MAX_FRAMES=<n>: stop the frame loop cleanly after n frames.
@@ -140,6 +150,12 @@ fn hex(s: &str) -> Option<u64> {
 impl DiagConfig {
     pub fn from_env() -> Self {
         Self {
+            gpu_backend: match string("XENON_GPU").as_deref().map(str::trim) {
+                Some(v) if v.eq_ignore_ascii_case("wgpu") || v.eq_ignore_ascii_case("hw") => {
+                    GpuBackendKind::Wgpu
+                }
+                _ => GpuBackendKind::Software,
+            },
             headless: flag("XENON_HEADLESS"),
             max_frames: parse("XENON_MAX_FRAMES"),
             skip_bootanim: flag("XENON_SKIP_BOOTANIM"),

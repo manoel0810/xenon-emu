@@ -19,7 +19,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let assets = xui::load();
 
-    let (ring_buffer, xenos_gpu) = gpu::setup(b.is_metro);
+    let (ring_buffer, xenos_gpu, wgpu_window) = gpu::setup(b.is_metro);
 
     // ==========================================================
     // ETAPA 3: Multi-Thread Guest Dispatcher & Live Input Loop
@@ -43,7 +43,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("[*] Primary thread object: TID=0x{:X}, handle 0x{:08X}, KTHREAD 0x{:08X}", tid, handle, kthread);
     }
 
-    let display = crate::ui::window::open(b.is_metro, &assets.xus_table, &assets.loaded_scenes)?;
+    let display = if wgpu_window.is_none() {
+        Some(crate::ui::window::open(b.is_metro, &assets.xus_table, &assets.loaded_scenes)?)
+    } else {
+        None
+    };
 
-    frame_loop::run(b, guest_threads, display, ring_buffer, xenos_gpu)
+    frame_loop::run(b, guest_threads, display, wgpu_window, ring_buffer, xenos_gpu)
 }

@@ -3,7 +3,9 @@ pub mod descriptors;
 pub mod display;
 pub mod draw_log;
 pub mod font;
+pub mod hw;
 pub mod pm4;
+pub mod present;
 pub mod register_file;
 pub mod registers;
 pub mod ring_buffer;
@@ -26,7 +28,9 @@ pub use display::{
     BufferSource, ColorSwizzle, DisplayMode, GpuDisplay, UntileMode, ViewMode, DISPLAY_HEIGHT,
     DISPLAY_WIDTH,
 };
+pub use hw::{WgpuBackend, WgpuContext, WgpuPresenter};
 pub use pm4::{build_type0, build_type3, Pm4Packet};
+pub use present::{DisplaySink, HeadlessDisplaySink};
 pub use rasterizer::{blend_pixel, rasterize_rounded_card};
 pub use ring_buffer::RingBuffer;
 pub use sw::SoftwareBackend;

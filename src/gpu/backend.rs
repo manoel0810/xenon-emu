@@ -26,6 +26,9 @@ pub trait GpuBackend {
     /// Notified on `PM4_INVALIDATE_STATE`.
     fn invalidate_state(&mut self, _mask: u32) {}
 
+    /// Notified when the host presentation surface is resized.
+    fn on_resize(&mut self, _width: u32, _height: u32) {}
+
     /// Reads back the latest presented frontbuffer into `dst` (host `0x00RRGGBB`) for headless/golden testing.
     fn readback_frontbuffer(&self, _bus: &MemoryBus, _dst: &mut [u32], _width: u32, _height: u32) -> bool {
         false

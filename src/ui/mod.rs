@@ -1,3 +1,2 @@
-//! Host-side user interface of the emulator binary.
-
+pub mod wgpu_window;
 pub mod window;

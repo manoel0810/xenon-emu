@@ -9,11 +9,13 @@ use xenon_emu::gpu::{GpuDisplay, RingBuffer, XenosGpu};
 
 use super::boot::Boot;
 use super::threads::{begin_dpc_call, begin_entry_call, end_entry_call, EntryFrame, ENTRY_RETURN_ORDINAL, bind_kthread, timer_dpc_thread, callback_stack_top, dynamic_thread_stack_top, end_dpc_call, interrupt_callback_thread, setup_kpcr, DpcFrame, GuestThread, DPC_RETURN_ORDINAL, DYNAMIC_STACK_SIZE};
+use crate::ui::wgpu_window::WgpuWindow;
 
 pub fn run(
     boot: Boot,
     mut guest_threads: Vec<GuestThread>,
-    mut display: GpuDisplay,
+    mut display: Option<GpuDisplay>,
+    mut wgpu_window: Option<WgpuWindow>,
     mut ring_buffer: RingBuffer,
     mut xenos_gpu: XenosGpu,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -59,7 +61,10 @@ pub fn run(
     // module entry points (DllMain) in progress per thread, run by XexLoadImage before it returns
     let mut entry_frames: HashMap<String, Vec<EntryFrame>> = HashMap::new();
     let mut frame = 0u64;
-    while display.is_open() {
+    while wgpu_window
+        .as_ref()
+        .map_or_else(|| display.as_ref().is_some_and(GpuDisplay::is_open), WgpuWindow::is_open)
+    {
         frame += 1;
         diag::watchdog::set_frame(frame);
         if kernel.title_terminated {
@@ -81,7 +86,14 @@ pub fn run(
                 break;
             }
         }
-        display.handle_input();
+        if let Some(win) = wgpu_window.as_mut() {
+            if let Some((rw, rh)) = win.poll_events() {
+                xenos_gpu.backend.on_resize(rw, rh);
+            }
+        }
+        if let Some(d) = display.as_mut() {
+            d.handle_input();
+        }
 
         // 1. Process any pending dynamic thread creations from ExCreateThread
         while let Some(pending) = kernel.pending_threads.pop() {
@@ -116,8 +128,10 @@ pub fn run(
         }
 
         // 2. Feed live unified gamepad state (USB controller or keyboard) into HLE Kernel
-        let gp_state = display.get_current_gamepad_state();
-        kernel.update_gamepad(gp_state);
+        if let Some(d) = display.as_mut() {
+            let gp_state = d.get_current_gamepad_state();
+            kernel.update_gamepad(gp_state);
+        }
 
         // 3. Interleave continuous guest execution of genuine dashboard threads
         // kernel timers due now: signaled (their waiters wake below); each DPC runs on a short-lived guest thread
@@ -390,19 +404,22 @@ pub fn run(
             }
         }
 
-        // 6. Direct Presentation: Boot Animation -> Direct ATI Xenos GPU Framebuffer
-        let needs_present = display.window.is_some() || frame == 70 || frame == 180 || frame == 290;
-        if needs_present {
-            display.present_guest_memory_framebuffer(&bus, frontbuffer, &xenos_gpu.color_buffer);
-            display.update()?;
+        // 6. Direct Presentation: when using WgpuWindow, XE_SWAP already presented GPU-side;
+        // otherwise present through legacy GpuDisplay.
+        if let Some(d) = display.as_mut() {
+            let needs_present = d.window.is_some() || frame == 70 || frame == 180 || frame == 290;
+            if needs_present {
+                d.present_guest_memory_framebuffer(&bus, frontbuffer, &xenos_gpu.color_buffer);
+                d.update()?;
 
-            if frame == 70 {
-                let _ = display.save_bmp(resolve_path("bootanim_ribbons.bmp"));
-            } else if frame == 180 {
-                let _ = display.save_bmp(resolve_path("bootanim_sphere.bmp"));
-            } else if frame == 290 {
-                let out_name = if is_metro { resolve_path("dash_17559_framebuffer.bmp") } else { resolve_path("dash_framebuffer.bmp") };
-                let _ = display.save_bmp(&out_name);
+                if frame == 70 {
+                    let _ = d.save_bmp(resolve_path("bootanim_ribbons.bmp"));
+                } else if frame == 180 {
+                    let _ = d.save_bmp(resolve_path("bootanim_sphere.bmp"));
+                } else if frame == 290 {
+                    let out_name = if is_metro { resolve_path("dash_17559_framebuffer.bmp") } else { resolve_path("dash_framebuffer.bmp") };
+                    let _ = d.save_bmp(&out_name);
+                }
             }
         }
 
@@ -452,5 +469,8 @@ pub fn run(
         profiler.print_hot();
     }
 
-    crate::ui::window::finish(&display, is_metro)
+    if let Some(d) = display.as_ref() {
+        crate::ui::window::finish(d, is_metro)?;
+    }
+    Ok(())
 }
