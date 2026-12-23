@@ -9,13 +9,18 @@ cd /d "%~dp0\.."
 set REPO_DIR=%CD%
 
 set BUILD_PROFILE=release
+set CARGO_TARGET=-p xenon-emu --bin xenon-emu
+if /i "%1"=="all" (
+    set CARGO_TARGET=--workspace
+    shift
+)
 if /i "%1"=="debug" (
     set BUILD_PROFILE=debug
-    echo [*] Perfil selecionado: DEBUG
-    cargo build
+    echo [*] Perfil selecionado: DEBUG (%CARGO_TARGET%)
+    cargo build %CARGO_TARGET%
 ) else (
-    echo [*] Perfil selecionado: RELEASE (Otimizado)
-    cargo build --release
+    echo [*] Perfil selecionado: RELEASE Otimizado (%CARGO_TARGET%)
+    cargo build --release %CARGO_TARGET%
 )
 
 if %ERRORLEVEL% NEQ 0 (

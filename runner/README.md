@@ -8,14 +8,51 @@ Esta pasta dedicada contém os scripts para compilar e executar o emulador em **
 
 | Arquivo | Descrição |
 |---|---|
-| `build.bat` | Script em lote (cmd/batch) para compilar o projeto em modo Release (ou Debug com `build.bat debug`). |
-| `build.ps1` | Script PowerShell para compilar com saída colorida e verificação de artefatos. |
-| `run_real.bat` | Script em lote para iniciar a execução do teste real da dashboard com janela 720p HD @ 60 FPS. |
-| `run_real.ps1` | Script PowerShell para teste real com limpeza automática de processos, suporte a parâmetros (`-SkipBootAnim`) e injeção de ambiente. |
+| `build.bat` | Compila o binário `xenon-emu` em Release (ou `build.bat debug` / `build.bat all` para o workspace inteiro). |
+| `build.ps1` | Script PowerShell para compilar `xenon-emu` (`-Profile Release\|Debug`, `-Workspace`). |
+| `run_real.bat` | Executa o emulador preservando variáveis `XENON_*` pré-definidas (atalho: `run_real.bat wgpu` ou `run_real.bat sw`). |
+| `run_real.ps1` | Script PowerShell completo com seleção de GPU (`-Gpu wgpu\|sw`), captura PNG/BMP, métricas GPU, slice/max frames e modo headless. |
 
 ---
 
-> **Atenção:** `run_real.bat`/`run_real.ps1` ligam por padrão o host real (`XENON_HOST=real`: sistema de arquivos e relógio do PC) e a **rede real** (`XENON_NET_ONLINE=1`: sockets TCP/UDP e DNS do PC acessíveis ao guest). O padrão do emulador sem esses scripts continua offline. O `run_real.ps1` também encerra à força qualquer processo `*xenon*` em execução.
+> **Atenção:** `run_real.bat`/`run_real.ps1` ligam por padrão o host real (`XENON_HOST=real`: sistema de arquivos e relógio do PC) e a **rede real** (`XENON_NET_ONLINE=1`: sockets TCP/UDP e DNS do PC acessíveis ao guest). Use `-Offline` no `run_real.ps1` (ou `set XENON_HOST=offline` / `set XENON_NET_ONLINE=0` antes do `.bat`) para manter offline. O `run_real.ps1` também encerra processos `*xenon*` residuais antes de iniciar.
+
+## Variáveis de Ambiente e Parâmetros Suportados
+
+| Parâmetro (`run_real.ps1`) | Variável de Ambiente | Padrão | Descrição |
+|---|---|---|---|
+| `-Gpu wgpu\|sw` | `XENON_GPU` | `sw` | Seleciona backend GPU acelerado (`wgpu`) ou oráculo em CPU (`sw`). |
+| `-Headless` | `XENON_HEADLESS` | `0` | Executa sem janela do SO (ideal para benchmarks e captura automatizada). |
+| `-SkipBootAnim` | `XENON_SKIP_BOOTANIM` | *(unset)* | Pula a animação de boot e inicia direto na dashboard. |
+| `-Slice <n>` | `XENON_SLICE` | `25000` | Instruções guest por thread/frame (ex.: `250000` acelera o boot da Metro Dashboard). |
+| `-MaxFrames <n>` | `XENON_MAX_FRAMES` | *(unset)* | Encerra o loop de forma limpa após `n` frames. |
+| `-CaptureDir <dir>` | `XENON_CAPTURE_DIR` | *(unset)* | Pasta de saída para capturas PNG do backend ativo (1º swap, periódicas e frame final). |
+| `-CaptureFile <path>` | `XENON_CAPTURE_FILE` | *(unset)* | Salva apenas o frame final em `.png` ou `.bmp`. |
+| `-CaptureEvery <n>` | `XENON_CAPTURE_EVERY` | `0` | Captura 1 PNG a cada `n` `XE_SWAP`s dentro de `XENON_CAPTURE_DIR`. |
+| `-CaptureFrames "100,500"` | `XENON_CAPTURE_FRAMES` | *(unset)* | Captura frames específicos dentro de `XENON_CAPTURE_DIR`. |
+| `-GpuMetrics` | `XENON_GPU_METRICS` | `1` (bat / com captura) | Imprime resumo de métricas da GPU (FPS, draws, copies, swaps, cache de shaders/PSOs, tempos e erros de validação). |
+| `-Offline` | `XENON_HOST=offline`, `XENON_NET_ONLINE=0` | `real` / `1` | Desliga host/rede reais. |
+| `-KeepEnv` | *(todos `XENON_*`)* | `false` | Mantém variáveis `XENON_*` já exportadas no shell em vez de limpá-las. |
+| `-ExtraEnv "K=V",...` | qualquer `XENON_*` | `@()` | Injeta variáveis extras (ex.: `XENON_DRAW_LOG=1`, `XENON_PM4_LOG=1`). |
+
+### Exemplos Rápidos
+
+```powershell
+# Janela interativa com GPU wgpu (pressione F12 para capturar PNG):
+.\runner\run_real.ps1 -Gpu wgpu -SkipBootAnim -Slice 250000 -GpuMetrics
+
+# Benchmark headless 1500 frames com captura de PNGs e métricas:
+.\runner\run_real.ps1 -Gpu wgpu -Headless -SkipBootAnim -Slice 250000 -MaxFrames 1500 `
+    -CaptureDir "$env:TEMP\xenon_captures" -CaptureEvery 100 -GpuMetrics
+```
+
+```bat
+:: Via Batch (CMD) com wgpu e captura:
+set XENON_SKIP_BOOTANIM=1
+set XENON_SLICE=250000
+set XENON_CAPTURE_DIR=%TEMP%\xenon_captures
+runner\run_real.bat wgpu
+```
 
 ## Ambiente Configurado no Teste Real
 
@@ -52,4 +89,5 @@ Ao executar `run_real.bat` ou `run_real.ps1`, as seguintes configurações de ha
 | Analógicos L3 / R3 | **Shift Esquerdo** / **Shift Direito** |
 | Alternar Buffers (Guest vs Dump) | **B** |
 | Alternar Cenas XUI | **1**, **2**, **3**, **4** |
+| Capturar Screenshot PNG (`wgpu`) | **F12** |
 | Fechar Janela com Segurança | **Shift + ESC** ou clique no **[X]** |
