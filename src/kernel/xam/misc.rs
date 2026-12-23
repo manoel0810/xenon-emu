@@ -96,12 +96,58 @@ impl KernelDispatcher {
                 }
             }
 
-            // 0x058A: XamGetLanguageLocaleFallbackString(language, buffer_size, buffer)
+            // 0x058A: XamGetLanguageLocaleFallbackString(language) -> guest const wchar_t* or NULL.
+            // Verified against retail xam.xex (0x81698dc8, table DAT_81a817c0): returns NULL for
+            // language 0 (Invalid) and 1 (English, root locale), and UTF-16 locale string for 2..17.
             0x058A => {
-                let p_buf = args.get(2).copied().unwrap_or(0);
-                let cch = (args.get(1).copied().unwrap_or(0) / 2) as usize;
-                Self::write_utf16_truncating(bus, p_buf, "en", cch);
-                0
+                let lang = (args.first().copied().unwrap_or(1) & 0xFF) as usize;
+                if lang <= 1 {
+                    return Some(0);
+                }
+                let slot = if lang < self.locale_fallback_strings.len() { lang } else { 0 };
+                if slot == 0 {
+                    return Some(0);
+                }
+                if self.locale_fallback_strings[slot] == 0 {
+                    let s = match slot {
+                        2 => "ja-jp",
+                        3 => "de-de",
+                        4 => "fr-fr",
+                        5 => "es-es",
+                        6 => "it-it",
+                        7 => "ko-kr",
+                        8 => "zh-tw",
+                        9 => "pt-pt",
+                        10 | 17 => "zh-cn",
+                        11 => "pl-pl",
+                        12 => "ru-ru",
+                        13 => "sv-se",
+                        14 => "tr-tr",
+                        15 => "nb-no",
+                        16 => "nl-nl",
+                        _ => "en-us",
+                    };
+                    let ptr = self.alloc_system(bus, 2 * (s.len() as u32 + 1));
+                    Self::write_utf16_truncating(bus, ptr, s, s.len() + 1);
+                    self.locale_fallback_strings[slot] = ptr as u32;
+                }
+                self.locale_fallback_strings[slot] as u64
+            }
+
+            // 0x058F: XamGetLocaleFromOnlineCountry(online_country) -> XLocale byte.
+            0x058F => {
+                let country = (args.first().copied().unwrap_or(0) & 0xFF) as u8;
+                crate::kernel::xconfig::locale_from_country(country) as u64
+            }
+
+            // 0x05A8: XamGetLanguageFromOnlineLanguage(online_language) -> XLanguage byte.
+            0x05A8 => {
+                let online_lang = (args.first().copied().unwrap_or(0) & 0xFF) as u32;
+                if (1..18).contains(&online_lang) {
+                    online_lang as u64
+                } else {
+                    crate::kernel::xconfig::language() as u64
+                }
             }
 
             // 0x058C: XamGetLanguageTypeface(language, buffer_size, buffer): the typeface locator of the language
@@ -569,5 +615,32 @@ mod tests {
         assert!(qpc2 > qpc1);
         let tc = xam(&mut k, &mut bus, 0x0415, &[]);
         assert!(tc > 0);
+    }
+
+    #[test]
+    fn locale_fallback_and_online_mapping_exports() {
+        let mut k = KernelDispatcher::new();
+        let mut bus = MemoryBus::new();
+
+        // 0x058A: XamGetLanguageLocaleFallbackString returns NULL for 0 (Invalid) and 1 (English),
+        // and a cached UTF-16 locale string for 2..17 (verified against retail xam.xex DAT_81a817c0).
+        assert_eq!(xam(&mut k, &mut bus, 0x058A, &[0]), 0);
+        assert_eq!(xam(&mut k, &mut bus, 0x058A, &[1]), 0);
+        let p_pt = xam(&mut k, &mut bus, 0x058A, &[9]);
+        assert_ne!(p_pt, 0);
+        assert_eq!(KernelDispatcher::read_utf16(&bus, p_pt), "pt-pt");
+        assert_eq!(xam(&mut k, &mut bus, 0x058A, &[9]), p_pt); // cached pointer
+        let p_ja = xam(&mut k, &mut bus, 0x058A, &[2]);
+        assert_eq!(KernelDispatcher::read_utf16(&bus, p_ja), "ja-jp");
+
+        // 0x058F: XamGetLocaleFromOnlineCountry (US=103 -> 36, Brazil=16 -> 5, unknown -> 36)
+        assert_eq!(xam(&mut k, &mut bus, 0x058F, &[103]), 36);
+        assert_eq!(xam(&mut k, &mut bus, 0x058F, &[16]), 5);
+        assert_eq!(xam(&mut k, &mut bus, 0x058F, &[255]), 36);
+
+        // 0x05A8: XamGetLanguageFromOnlineLanguage (1..17 identity, out of range -> XConfig language)
+        assert_eq!(xam(&mut k, &mut bus, 0x05A8, &[1]), 1);
+        assert_eq!(xam(&mut k, &mut bus, 0x05A8, &[9]), 9);
+        assert_eq!(xam(&mut k, &mut bus, 0x05A8, &[0]), 1);
     }
 }

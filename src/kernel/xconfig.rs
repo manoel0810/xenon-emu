@@ -33,16 +33,20 @@ pub fn language() -> u32 {
     if USER_LANGUAGE < MAX_LANGUAGES { USER_LANGUAGE } else { 1 }
 }
 
-/// xeXamGetLocale (xeXamGetLocaleEx(111, 43)): the configured country's locale, else the region fallback (US = 36).
-pub fn locale() -> u8 {
-    let country = USER_COUNTRY;
+/// xeXamGetLocaleFromCountry: maps an XOnlineCountry byte (0..=111) to XLocale (0..=43).
+pub fn locale_from_country(country: u8) -> u8 {
     if country <= 111 {
-        let locale = LOCALE_FROM_COUNTRY.get(country as usize).copied().unwrap_or(0);
-        if locale <= 43 {
-            return locale;
+        let loc = LOCALE_FROM_COUNTRY.get(country as usize).copied().unwrap_or(0);
+        if loc != 0 && loc <= 43 {
+            return loc;
         }
     }
-    36
+    36 // US fallback
+}
+
+/// xeXamGetLocale (xeXamGetLocaleEx(111, 43)): the configured country's locale, else the region fallback (US = 36).
+pub fn locale() -> u8 {
+    locale_from_country(USER_COUNTRY)
 }
 
 pub const CATEGORY_SECURED: u16 = 0x02;

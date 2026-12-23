@@ -108,6 +108,8 @@ pub struct KernelDispatcher {
     /// XamGetLanguageTypefacePatch locator strings in guest memory, allocated on first use (Xenia XamState
     /// language_type_face_patch_), indices 1..3.
     pub typeface_patches: [u32; 4],
+    /// XamGetLanguageLocaleFallbackString UTF-16 strings in guest memory, allocated on first use (by language 0..18).
+    pub locale_fallback_strings: [u32; 18],
 }
 
 impl KernelDispatcher {
@@ -160,6 +162,7 @@ impl KernelDispatcher {
             host: crate::host::default_host(),
             audio_clients: [None; 8],
             typeface_patches: [0; 4],
+            locale_fallback_strings: [0; 18],
             vfs: {
                 let mut vfs = super::vfs::VirtualFileSystem::new();
                 // XENON_FLASH_DIR: the console's flash files (fonts, xam.xex resources as .xzp) as \Device\Flash

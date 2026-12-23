@@ -16,8 +16,36 @@ impl KernelDispatcher {
             // 0x0182: XeCryptHmacSha | 0x0183: XeCryptHmacShaVerify
             0x0182 | 0x0183 => 1,
 
-            // 0x0187: XeCryptMd5 | 0x018E: XeCryptRotSumSha | 0x0192: XeCryptSha
-            0x0187 | 0x018E | 0x0192 => 0,
+            // 0x0187: XeCryptMd5 | 0x018E: XeCryptRotSumSha
+            0x0187 | 0x018E => 0,
+
+            // 0x0192: XeCryptSha(pbInp1, cbInp1, pbInp2, cbInp2, pbInp3, cbInp3, pbOut, cbOut)
+            // Computes SHA-1 over up to three contiguous guest input buffers and writes up to
+            // min(cbOut, 20) bytes of the big-endian digest to pbOut. Used by dash.xex XUI font
+            // paging to verify every 4 KB page of .xtt/.xttp1 typeface files.
+            0x0192 => {
+                use sha1::{Digest, Sha1};
+                let arg = |i: usize| args.get(i).copied().unwrap_or(0) & 0xFFFF_FFFF;
+                let mut hasher = Sha1::new();
+                for pair in 0..3 {
+                    let ptr = arg(pair * 2);
+                    let len = arg(pair * 2 + 1) as usize;
+                    if ptr != 0 && len > 0 {
+                        let mut buf = vec![0u8; len];
+                        for (i, b) in buf.iter_mut().enumerate() {
+                            *b = bus.read_u8(ptr + i as u64).unwrap_or(0);
+                        }
+                        hasher.update(&buf);
+                    }
+                }
+                let digest = hasher.finalize();
+                let out_ptr = arg(6);
+                let out_len = (arg(7) as usize).min(digest.len());
+                if out_ptr != 0 && out_len > 0 {
+                    let _ = bus.load_bytes(out_ptr, &digest[..out_len]);
+                }
+                0
+            }
 
             // 0x018A: XeCryptRandom (pBuffer, cbBuffer) per the generated export table; the dash calls it 4096x with (buf, 4).
             // (An older comment here called it VeSetHandlers.) Fill the buffer with deterministic xorshift bytes.
@@ -60,5 +88,43 @@ impl KernelDispatcher {
 
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::kernel::dispatcher::KernelDispatcher;
+    use crate::memory::MemoryBus;
+
+    #[test]
+    fn xe_crypt_sha_matches_fips_vectors() {
+        let mut k = KernelDispatcher::new();
+        let mut bus = MemoryBus::new();
+
+        // Standard SHA-1("abc") = a9993e36 4706816a ba3e2571 7850c26c 9cd0d89d
+        let in1 = 0x4100_0000u64;
+        let out = 0x4100_0100u64;
+        bus.load_bytes(in1, b"abc").unwrap();
+        assert_eq!(k.dispatch("xboxkrnl.exe", 0x0192, &[in1, 3, 0, 0, 0, 0, out, 20], &mut bus), 0);
+        let got: Vec<u8> = (0..20).map(|i| bus.read_u8(out + i).unwrap()).collect();
+        assert_eq!(
+            got,
+            [
+                0xA9, 0x99, 0x3E, 0x36, 0x47, 0x06, 0x81, 0x6A, 0xBA, 0x3E,
+                0x25, 0x71, 0x78, 0x50, 0xC2, 0x6C, 0x9C, 0xD0, 0xD8, 0x9D,
+            ]
+        );
+
+        // Multi-buffer concatenation: "a" + "b" + "c" == SHA-1("abc"), truncated to 8 bytes
+        let in2 = 0x4100_0010u64;
+        let in3 = 0x4100_0020u64;
+        let out2 = 0x4100_0200u64;
+        bus.load_bytes(in1, b"a").unwrap();
+        bus.load_bytes(in2, b"b").unwrap();
+        bus.load_bytes(in3, b"c").unwrap();
+        assert_eq!(k.dispatch("xboxkrnl.exe", 0x0192, &[in1, 1, in2, 1, in3, 1, out2, 8], &mut bus), 0);
+        let got2: Vec<u8> = (0..8).map(|i| bus.read_u8(out2 + i).unwrap()).collect();
+        assert_eq!(got2, [0xA9, 0x99, 0x3E, 0x36, 0x47, 0x06, 0x81, 0x6A]);
+        assert_eq!(bus.read_u8(out2 + 8).unwrap(), 0);
     }
 }
